@@ -8,7 +8,19 @@
 	"main": "src/index.ts",
 	"compatibility_date": "2026-12-10",
 	"observability": {
-		"enabled": true
+		"enabled": true,
+		"traces": {
+			"enabled": true
+		},
+		/**
+		 * Agent Tracing
+		 * Lets the Agents tab and the agent traces API list this Worker's agent traces.
+		 * Not in Wrangler's schema yet, so Wrangler warns about "agents" and still deploys.
+		 * https://developers.cloudflare.com/agents/runtime/observability/tracing/
+		 */
+		"agents": {
+			"enabled": true
+		}
 	},
 	"upload_source_maps": true
 	/**
