@@ -1,0 +1,4 @@
+# Runs lint-staged on the staged files. It is called directly because husky adds
+# node_modules/.bin to PATH; going through `pnpm exec` would let pnpm's dependency
+# check trigger an install in the middle of a commit.
+lint-staged
