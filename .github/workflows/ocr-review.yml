@@ -44,10 +44,10 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     timeout-minutes: 60
     steps:
-      # The model's requests come out of the same plan as day-to-day
-      # development, which the provider rates: a file gets one review round
-      # instead of two, and files are reviewed one at a time. One request may
-      # take 900 seconds; the default of 300 cut a review of two files short.
+      # The review itself runs with the action's defaults: two rounds a file,
+      # and the files reviewed together. A request may take 900 seconds, which
+      # is not the default of 300: that cut a review of two files short, and a
+      # review that is cut short blocks the merge.
       - name: Review the diff
         id: ocr
         uses: alibaba/open-code-review@814bc27283301154d6cc056709fe1df8de157870 # v1.14.15
@@ -58,9 +58,6 @@ jobs:
           llm_use_anthropic: 'false'
           llm_protocol: openai
           language: Chinese
-          effort: low
-          review_concurrency: 1
-          review_task_timeout: 30
           llm_timeout: 900
           route_severity_below: ${{ env.OCR_ADVISORY_SEVERITY }}
 
