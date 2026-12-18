@@ -331,10 +331,107 @@ function Sidebar({ tools, activeTools, onClose }: { tools: readonly ToolInfo[]; 
 	);
 }
 
+/** The models to switch the session to, one row each, the current one marked. */
+function ModelRows({
+	models,
+	currentModel,
+	onPick,
+}: {
+	models: readonly ModelInfo[];
+	currentModel: string;
+	onPick: (model: ModelInfo) => void;
+}) {
+	return (
+		<>
+			{models.map((item) => {
+				const key = `${item.provider}/${item.id}`;
+				return (
+					<button
+						key={key}
+						type="button"
+						role="menuitem"
+						onClick={() => onPick(item)}
+						className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-kumo-elevated ${
+							key === currentModel ? 'bg-kumo-elevated' : ''
+						}`}
+					>
+						<span className="min-w-0 flex-1 truncate text-xs">{item.name || item.id}</span>
+						{key === currentModel ? <CheckIcon size={14} className="shrink-0 text-kumo-accent" /> : null}
+					</button>
+				);
+			})}
+		</>
+	);
+}
+
+/**
+ * The model badge, as a menu: the session's model by name, and the ones to
+ * switch it to. It stands where the badge does, from `sm` up; narrower screens
+ * show no badge and switch from the session menu instead.
+ */
+function ModelMenu({
+	models,
+	currentModel,
+	onPick,
+}: {
+	models: readonly ModelInfo[];
+	currentModel: string;
+	onPick: (model: ModelInfo) => void;
+}) {
+	const [open, setOpen] = useState(false);
+	const ref = useRef<HTMLDivElement>(null);
+
+	// A press outside, or Escape, closes the menu.
+	useEffect(() => {
+		if (!open) return;
+		const onPointerDown = (event: PointerEvent) => {
+			if (!ref.current?.contains(event.target as Node)) setOpen(false);
+		};
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') setOpen(false);
+		};
+		document.addEventListener('pointerdown', onPointerDown);
+		document.addEventListener('keydown', onKeyDown);
+		return () => {
+			document.removeEventListener('pointerdown', onPointerDown);
+			document.removeEventListener('keydown', onKeyDown);
+		};
+	}, [open]);
+
+	return (
+		<div ref={ref} className="relative">
+			<button
+				type="button"
+				aria-haspopup="menu"
+				aria-expanded={open}
+				aria-label="Model"
+				onClick={() => setOpen((value) => !value)}
+				className="flex items-center gap-1 rounded"
+			>
+				<Badge variant="secondary">{currentModel.split('/').at(-1)}</Badge>
+				<CaretDownIcon size={12} className="text-kumo-subtle" />
+			</button>
+			{open ? (
+				<div role="menu" className="absolute top-full right-0 z-10 mt-2 w-56 rounded-xl border border-kumo-line bg-kumo-base p-1 shadow-lg">
+					<p className="px-3 pt-1 pb-0.5 text-[10px] font-semibold tracking-wide text-kumo-inactive uppercase">Model</p>
+					<ModelRows
+						models={models}
+						currentModel={currentModel}
+						onPick={(item) => {
+							setOpen(false);
+							onPick(item);
+						}}
+					/>
+				</div>
+			) : null}
+		</div>
+	);
+}
+
 /**
  * The menu under the session's title: the sessions this browser opened, newest
  * first, to go back to one (each is its own agent, so the Worker still has the
- * transcript), the models to switch the session to, and a way out.
+ * transcript), and a way out. On narrow screens it also switches the model.
  */
 function SessionMenu({
 	sessions,
@@ -404,25 +501,10 @@ function SessionMenu({
 						</button>
 					))
 				)}
-				<div className="mt-1 border-t border-kumo-line pt-1">
+				{/* Narrow screens have no model badge, so the session menu switches the model. */}
+				<div className="mt-1 border-t border-kumo-line pt-1 sm:hidden">
 					<p className="px-3 pt-1 pb-0.5 text-[10px] font-semibold tracking-wide text-kumo-inactive uppercase">Model</p>
-					{models.map((item) => {
-						const key = `${item.provider}/${item.id}`;
-						return (
-							<button
-								key={key}
-								type="button"
-								role="menuitem"
-								onClick={() => onPick(item)}
-								className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-kumo-elevated ${
-									key === currentModel ? 'bg-kumo-elevated' : ''
-								}`}
-							>
-								<span className="min-w-0 flex-1 truncate text-xs">{item.name || item.id}</span>
-								{key === currentModel ? <CheckIcon size={14} className="shrink-0 text-kumo-accent" /> : null}
-							</button>
-						);
-					})}
+					<ModelRows models={models} currentModel={currentModel} onPick={onPick} />
 				</div>
 				<div className="mt-1 flex border-t border-kumo-line pt-1">
 					<Button variant="ghost" size="sm" className="flex-1" icon={<PlusIcon size={14} />} onClick={onNew}>
@@ -558,6 +640,12 @@ function Chat({
 
 	const newSession = () => openSession(crypto.randomUUID());
 
+	/** Switch this session's model, and close the menu it was picked from. */
+	const pickModel = (item: ModelInfo) => {
+		setMenuOpen(false);
+		setModel(item);
+	};
+
 	const empty = messages.length === 0 && !earlier && !live && !running;
 
 	return (
@@ -582,10 +670,7 @@ function Chat({
 										models={models}
 										currentModel={currentModel}
 										onOpen={openSession}
-										onPick={(item) => {
-											setMenuOpen(false);
-											setModel(item);
-										}}
+										onPick={pickModel}
 										onNew={newSession}
 										onSignOut={onSignOut}
 									/>
@@ -606,9 +691,9 @@ function Chat({
 							</div>
 						</div>
 						<div className="flex shrink-0 items-center gap-1.5">
-							<Badge variant="secondary" className="hidden sm:inline-flex">
-								{model?.modelId ?? defaultModel.split('/').at(-1)}
-							</Badge>
+							<div className="hidden sm:block">
+								<ModelMenu models={models} currentModel={currentModel} onPick={pickModel} />
+							</div>
 							<Badge variant={connected ? 'success' : 'secondary'}>
 								{connected ? 'Live' : status === 'connecting' ? 'Connecting' : 'Reconnecting'}
 							</Badge>
