@@ -1,0 +1,827 @@
+import { Badge, Button, Empty, InputArea, PoweredByCloudflare, Surface, Text } from '@cloudflare/kumo';
+import {
+	ArrowUpIcon,
+	BrainIcon,
+	CaretDownIcon,
+	CheckCircleIcon,
+	FilePlusIcon,
+	GearIcon,
+	LockKeyIcon,
+	MagnifyingGlassIcon,
+	MoonIcon,
+	NotePencilIcon,
+	PaperPlaneRightIcon,
+	PlusIcon,
+	SignOutIcon,
+	StopIcon,
+	SunIcon,
+	WrenchIcon,
+	XCircleIcon,
+	XIcon,
+} from '@phosphor-icons/react';
+import { code } from '@streamdown/code';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Streamdown } from 'streamdown';
+import { clearToken, initialToken, socketQuery, storeToken, verifyToken } from './access';
+import { DEFAULT_MODEL } from './config';
+import type { ToolInfo, TranscriptMessage, TranscriptPart } from './protocol';
+import { loadSessions, renameSession, saveSessions, touchSession, type SessionInfo } from './sessions';
+import { usePiSession } from './use-pi-session';
+import './styles.css';
+
+const SESSION_KEY = 'pi-session';
+/** How close to the bottom (px) still counts as "at the bottom". */
+const BOTTOM_THRESHOLD = 32;
+
+/** A message projected from a pi entry: anything but a gap. */
+type EntryMessage = Exclude<TranscriptMessage, { role: 'gap' }>;
+
+const SUGGESTIONS = [
+	{
+		icon: <FilePlusIcon size={15} />,
+		label: 'Write a file',
+		value: 'Write a haiku about Durable Objects to /workspace/haiku.txt, then read it back.',
+	},
+	{
+		icon: <MagnifyingGlassIcon size={15} />,
+		label: 'Search the workspace',
+		value: 'List the files in /workspace and grep them for "haiku".',
+	},
+	{
+		icon: <NotePencilIcon size={15} />,
+		label: 'Draft a plan',
+		value: 'Draft a short plan for a personal website in /workspace/plan.md, then show it.',
+	},
+] satisfies Array<{ icon: ReactNode; label: string; value: string }>;
+
+/** The session this tab shows: the last one it had, or a new one. */
+function currentSession(): string {
+	const existing = localStorage.getItem(SESSION_KEY);
+	if (existing) return existing;
+	const created = crypto.randomUUID();
+	localStorage.setItem(SESSION_KEY, created);
+	return created;
+}
+
+/** How long ago `time` was, for the session menu. */
+function ago(time: number): string {
+	const minutes = Math.round((Date.now() - time) / 60_000);
+	if (minutes < 1) return 'now';
+	if (minutes < 60) return `${minutes}m ago`;
+	const hours = Math.round(minutes / 60);
+	if (hours < 24) return `${hours}h ago`;
+	return `${Math.round(hours / 24)}d ago`;
+}
+
+function textOf(message: TranscriptMessage): string {
+	return message.parts.map((part) => (part.type === 'text' ? part.text : '')).join('');
+}
+
+function ModeToggle() {
+	const [mode, setMode] = useState(() => localStorage.getItem('theme') ?? 'light');
+
+	useEffect(() => {
+		document.documentElement.setAttribute('data-mode', mode);
+		document.documentElement.style.colorScheme = mode;
+		localStorage.setItem('theme', mode);
+	}, [mode]);
+
+	return (
+		<Button
+			variant="ghost"
+			shape="square"
+			aria-label="Toggle theme"
+			onClick={() => setMode((value) => (value === 'light' ? 'dark' : 'light'))}
+			icon={mode === 'light' ? <MoonIcon size={16} /> : <SunIcon size={16} />}
+		/>
+	);
+}
+
+function JsonBlock({ value }: { value: unknown }) {
+	return (
+		<pre className="max-h-40 overflow-auto rounded-lg bg-kumo-elevated p-2.5 text-xs leading-5 whitespace-pre-wrap break-words">
+			{typeof value === 'string' ? value : JSON.stringify(value, null, 2)}
+		</pre>
+	);
+}
+
+function ToolCallCard({ part, running }: { part: Extract<TranscriptPart, { type: 'tool-call' }>; running: boolean }) {
+	return (
+		<details className="rounded-xl border border-kumo-line bg-kumo-base">
+			<summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2.5">
+				{running ? (
+					<GearIcon size={14} className="animate-spin text-kumo-inactive" />
+				) : (
+					<CheckCircleIcon size={14} className="text-kumo-success" />
+				)}
+				<span className="min-w-0 flex-1 truncate text-xs font-semibold">{part.name}</span>
+				<Badge variant="secondary">{running ? 'Running' : 'Called'}</Badge>
+			</summary>
+			<div className="border-t border-kumo-line px-3 py-3">
+				<p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-kumo-inactive">Arguments</p>
+				<JsonBlock value={part.arguments} />
+			</div>
+		</details>
+	);
+}
+
+function ToolResultCard({ part }: { part: Extract<TranscriptPart, { type: 'tool-result' }> }) {
+	const text = part.content
+		.filter((content) => content.type === 'text')
+		.map((content) => (content.type === 'text' ? content.text : ''))
+		.join('\n');
+	const images = part.content.filter((content) => content.type === 'image');
+	return (
+		<details className="rounded-xl border border-kumo-line bg-kumo-base">
+			<summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2.5">
+				{part.error ? <XCircleIcon size={14} className="text-kumo-danger" /> : <CheckCircleIcon size={14} className="text-kumo-success" />}
+				<span className="min-w-0 flex-1 truncate text-xs">
+					<span className="font-semibold">{part.name}</span>
+					{text ? <span className="ml-2 text-kumo-subtle">{text}</span> : null}
+				</span>
+				<Badge variant={part.error ? 'destructive' : 'secondary'}>{part.error ? 'Failed' : 'Done'}</Badge>
+			</summary>
+			<div className="space-y-3 border-t border-kumo-line px-3 py-3">
+				{text ? (
+					<div>
+						<p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-kumo-inactive">Result</p>
+						<JsonBlock value={text} />
+					</div>
+				) : null}
+				{images.map((image, index) =>
+					image.type === 'image' ? (
+						<img
+							key={index}
+							src={`data:${image.mimeType};base64,${image.data}`}
+							alt={`${part.name} output`}
+							className="max-w-full rounded-lg"
+						/>
+					) : null,
+				)}
+				{part.details !== undefined ? (
+					<div>
+						<p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-kumo-inactive">Details</p>
+						<JsonBlock value={part.details} />
+					</div>
+				) : null}
+			</div>
+		</details>
+	);
+}
+
+function AssistantPart({ part, running }: { part: TranscriptPart; running: boolean }) {
+	switch (part.type) {
+		case 'text':
+			return (
+				<Streamdown className="sd-theme text-sm leading-6" plugins={{ code }} controls={false}>
+					{part.text}
+				</Streamdown>
+			);
+		case 'thinking':
+			return (
+				<details className="rounded-xl border border-kumo-line px-3 py-2">
+					<summary className="cursor-pointer list-none text-xs font-semibold text-kumo-subtle">Thinking</summary>
+					<p className="mt-2 text-xs leading-5 whitespace-pre-wrap text-kumo-subtle italic">{part.text}</p>
+				</details>
+			);
+		case 'tool-call':
+			return <ToolCallCard part={part} running={running} />;
+		case 'tool-result':
+			return <ToolResultCard part={part} />;
+		case 'image':
+			return <img src={`data:${part.mimeType};base64,${part.data}`} alt="" className="max-w-full rounded-lg" />;
+	}
+}
+
+function UserMessage({ message }: { message: EntryMessage }) {
+	const text = textOf(message);
+	return (
+		<div className="flex justify-end">
+			<div className="max-w-[85%] rounded-2xl rounded-br-md bg-kumo-contrast px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-kumo-inverse">
+				{text}
+			</div>
+		</div>
+	);
+}
+
+function AssistantMessage({
+	message,
+	streaming = false,
+	runningTools,
+}: {
+	message: EntryMessage;
+	streaming?: boolean;
+	runningTools: readonly string[];
+}) {
+	return (
+		<div className="flex items-start gap-3">
+			<div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-kumo-brand text-white">
+				<BrainIcon size={17} weight="bold" />
+			</div>
+			<div className="min-w-0 flex-1 space-y-3">
+				{message.parts.map((part, index) => (
+					<AssistantPart
+						key={`${message.id}-${index}`}
+						part={part}
+						running={streaming && part.type === 'tool-call' && runningTools.includes(part.name)}
+					/>
+				))}
+				{streaming ? <span className="streaming-cursor" /> : null}
+				{message.error ? (
+					<div role="alert" className="rounded-xl bg-kumo-danger/10 px-4 py-3 text-sm text-kumo-danger">
+						{message.error}
+					</div>
+				) : null}
+			</div>
+		</div>
+	);
+}
+
+function ToolMessage({ message }: { message: EntryMessage }) {
+	return (
+		<div className="ml-11 space-y-2">
+			{message.parts.map((part, index) =>
+				part.type === 'tool-result' ? <ToolResultCard key={`${message.id}-${index}`} part={part} /> : null,
+			)}
+		</div>
+	);
+}
+
+/** A compaction: the model now reads this summary instead of what came before. */
+function SummaryNotice({ message }: { message: EntryMessage }) {
+	const summary = textOf(message);
+	return (
+		<details className="group text-center text-xs text-kumo-inactive">
+			<summary className="cursor-pointer list-none hover:text-kumo-subtle">
+				Earlier messages summarized
+				<span className="group-open:hidden"> · Show summary</span>
+			</summary>
+			<div className="mt-2 rounded-xl border border-kumo-line bg-kumo-base px-4 py-3 text-left">
+				<Streamdown className="sd-theme sd-summary text-xs leading-5 text-kumo-subtle" plugins={{ code }} controls={false}>
+					{summary}
+				</Streamdown>
+			</div>
+		</details>
+	);
+}
+
+function Message({
+	message,
+	streaming = false,
+	runningTools,
+	loading = false,
+	onFillGap,
+}: {
+	message: TranscriptMessage;
+	streaming?: boolean;
+	runningTools: readonly string[];
+	loading?: boolean;
+	onFillGap?: (gap: Extract<TranscriptMessage, { role: 'gap' }>) => void;
+}) {
+	switch (message.role) {
+		case 'user':
+			return <UserMessage message={message} />;
+		case 'assistant':
+			return <AssistantMessage message={message} streaming={streaming} runningTools={runningTools} />;
+		case 'tool':
+			return <ToolMessage message={message} />;
+		case 'notice':
+			return message.parts.length === 0 ? null : <p className="text-center text-xs text-kumo-inactive">{textOf(message)}</p>;
+		case 'summary':
+			return <SummaryNotice message={message} />;
+		case 'gap':
+			// Entries this tab missed while it was away.
+			return (
+				<div className="flex justify-center">
+					<Button variant="ghost" size="sm" loading={loading} onClick={() => onFillGap?.(message)}>
+						Load missing messages
+					</Button>
+				</div>
+			);
+	}
+}
+
+function Sidebar({ tools, activeTools, onClose }: { tools: readonly ToolInfo[]; activeTools: readonly string[]; onClose: () => void }) {
+	return (
+		<aside className="flex min-h-0 flex-col border-l border-kumo-line bg-kumo-base" aria-label="Tools">
+			<div className="flex h-[68px] shrink-0 items-center justify-between gap-2 border-b border-kumo-line px-4">
+				<Text size="sm" bold>
+					Tools
+				</Text>
+				<Button variant="ghost" shape="square" aria-label="Close tools" onClick={onClose} icon={<XIcon size={16} />} />
+			</div>
+			<div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+				{tools.map((tool) => (
+					<Surface key={tool.name} className="rounded-lg p-3 ring ring-kumo-line">
+						<div className="flex items-center gap-2">
+							{activeTools.includes(tool.name) ? (
+								<GearIcon size={14} className="animate-spin text-kumo-accent" />
+							) : (
+								<WrenchIcon size={14} className="text-kumo-inactive" />
+							)}
+							<code className="text-xs font-semibold">{tool.name}</code>
+						</div>
+						<p className="mt-1 text-xs text-kumo-subtle">{tool.description}</p>
+					</Surface>
+				))}
+			</div>
+		</aside>
+	);
+}
+
+/**
+ * The sessions this browser opened, newest first, to go back to one. Each is
+ * its own agent, so the Worker still has the transcript.
+ */
+function SessionMenu({
+	sessions,
+	session,
+	onOpen,
+	onNew,
+	onSignOut,
+}: {
+	sessions: readonly SessionInfo[];
+	session: string;
+	onOpen: (id: string) => void;
+	onNew: () => void;
+	onSignOut: () => void;
+}) {
+	const ref = useRef<HTMLDivElement>(null);
+
+	// A press outside, or Escape, closes the menu.
+	useEffect(() => {
+		const onPointerDown = (event: PointerEvent) => {
+			if (!ref.current?.contains(event.target as Node)) onOpen(session);
+		};
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') onOpen(session);
+		};
+		document.addEventListener('pointerdown', onPointerDown);
+		document.addEventListener('keydown', onKeyDown);
+		return () => {
+			document.removeEventListener('pointerdown', onPointerDown);
+			document.removeEventListener('keydown', onKeyDown);
+		};
+	}, [onOpen, session]);
+
+	return (
+		<div ref={ref} className="relative">
+			<button
+				type="button"
+				aria-haspopup="menu"
+				aria-expanded={true}
+				className="flex max-w-xs items-center gap-1 rounded text-xs text-kumo-subtle hover:text-kumo-default lg:max-w-sm"
+			>
+				<span className="truncate">{sessions.find((item) => item.id === session)?.title || `Session ${session.slice(0, 8)}`}</span>
+				<CaretDownIcon size={12} />
+			</button>
+			<div role="menu" className="absolute top-full left-0 z-10 mt-2 w-72 rounded-xl border border-kumo-line bg-kumo-base p-1 shadow-lg">
+				{sessions.length === 0 ? (
+					<p className="px-3 py-2 text-xs text-kumo-inactive">No other sessions yet</p>
+				) : (
+					sessions.map((item) => (
+						<button
+							key={item.id}
+							type="button"
+							role="menuitem"
+							onClick={() => onOpen(item.id)}
+							className={`flex w-full items-baseline gap-2 rounded-lg px-3 py-2 text-left hover:bg-kumo-elevated ${
+								item.id === session ? 'bg-kumo-elevated' : ''
+							}`}
+						>
+							<span className="min-w-0 flex-1 truncate text-xs">{item.title || `Session ${item.id.slice(0, 8)}`}</span>
+							<span className="shrink-0 text-[10px] text-kumo-inactive">{ago(item.updatedAt)}</span>
+						</button>
+					))
+				)}
+				<div className="mt-1 flex border-t border-kumo-line pt-1">
+					<Button variant="ghost" size="sm" className="flex-1" icon={<PlusIcon size={14} />} onClick={onNew}>
+						New session
+					</Button>
+					<Button variant="ghost" size="sm" shape="square" aria-label="Sign out" icon={<SignOutIcon size={14} />} onClick={onSignOut} />
+				</div>
+			</div>
+		</div>
+	);
+}
+
+function Chat({ token, onSignOut }: { token: string; onSignOut: () => void }) {
+	const [session, setSession] = useState(currentSession);
+	const [sessions, setSessions] = useState(loadSessions);
+	const [menuOpen, setMenuOpen] = useState(false);
+	const [prompt, setPrompt] = useState('');
+	const [toolsOpen, setToolsOpen] = useState(() => window.matchMedia('(min-width: 1100px)').matches);
+	const endRef = useRef<HTMLDivElement>(null);
+	const scrollRef = useRef<HTMLElement>(null);
+	// Distance from the bottom to keep while earlier messages load above.
+	const keepFromBottom = useRef<number | null>(null);
+	// Whether the reader is at the bottom: new messages scroll into view only
+	// then, not while they read earlier ones.
+	const following = useRef(true);
+	const lastScrollTop = useRef(0);
+	const {
+		status,
+		messages,
+		earlier,
+		loading,
+		live,
+		running,
+		tools: running_,
+		catalog,
+		queued,
+		retry,
+		model,
+		error,
+		submit: submitPrompt,
+		abort,
+		loadEarlier,
+		fillGap,
+	} = usePiSession(session, socketQuery(token));
+	const runningTools = running_.map((tool) => tool.name);
+	const parkedTools = running_.filter((tool) => tool.parked).map((tool) => tool.name);
+	const newestId = messages.at(-1)?.id;
+	const oldestId = messages[0]?.id;
+
+	// The list of sessions is what local storage has.
+	useEffect(() => saveSessions(sessions), [sessions]);
+
+	// This session is the one used most recently.
+	useEffect(() => {
+		setSessions((known) => touchSession(known, session));
+	}, [session]);
+
+	// The session's first prompt is its name in the menu.
+	const firstPrompt = messages.find((message) => message.role === 'user');
+	useEffect(() => {
+		if (firstPrompt !== undefined) setSessions((known) => renameSession(known, session, textOf(firstPrompt)));
+	}, [session, firstPrompt]);
+
+	// Follow new messages, not the earlier ones loading above.
+	useEffect(() => {
+		if (following.current) {
+			endRef.current?.scrollIntoView({ behavior: 'smooth' });
+		}
+	}, [newestId, live, running]);
+
+	// Scrolling up stops following; scrolling back to the bottom resumes it.
+	const onScroll = () => {
+		const scroller = scrollRef.current;
+		if (scroller === null) return;
+		const fromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+		if (fromBottom <= BOTTOM_THRESHOLD) following.current = true;
+		else if (scroller.scrollTop < lastScrollTop.current - 1) {
+			following.current = false;
+		}
+		lastScrollTop.current = scroller.scrollTop;
+	};
+
+	// Earlier messages loaded above: keep what was on screen in place.
+	useLayoutEffect(() => {
+		const scroller = scrollRef.current;
+		if (scroller !== null && keepFromBottom.current !== null) {
+			scroller.scrollTop = scroller.scrollHeight - keepFromBottom.current;
+		}
+		if (!loading) keepFromBottom.current = null;
+	}, [oldestId, loading]);
+
+	const showEarlier = () => {
+		const scroller = scrollRef.current;
+		if (scroller !== null) {
+			keepFromBottom.current = scroller.scrollHeight - scroller.scrollTop;
+		}
+		loadEarlier();
+	};
+
+	const connected = status === 'open';
+
+	/** While a run is going, Enter queues a follow-up and Steer joins the run. */
+	const submit = (whenBusy: 'followUp' | 'steer' = 'followUp') => {
+		const text = prompt.trim();
+		if (!text || !connected) return;
+		setPrompt('');
+		// Sending a message always brings the conversation back to the bottom.
+		following.current = true;
+		submitPrompt(text, whenBusy);
+	};
+
+	/** Show another session, or the same one: which only closes the menu. */
+	const openSession = (id: string) => {
+		setMenuOpen(false);
+		if (id === session) return;
+		localStorage.setItem(SESSION_KEY, id);
+		following.current = true;
+		setSession(id);
+	};
+
+	const newSession = () => openSession(crypto.randomUUID());
+
+	const empty = messages.length === 0 && !earlier && !live && !running;
+
+	return (
+		<div
+			className={`grid h-dvh overflow-hidden bg-kumo-elevated text-kumo-default ${
+				toolsOpen ? 'lg:grid-cols-[minmax(520px,1fr)_minmax(300px,26vw)]' : 'grid-cols-1'
+			}`}
+		>
+			<section className="flex min-h-0 min-w-0 flex-col" aria-label="Chat">
+				<header className="shrink-0 border-b border-kumo-line bg-kumo-base">
+					<div className="mx-auto flex h-[68px] max-w-3xl items-center justify-between gap-3 px-5">
+						<div className="flex min-w-0 items-center gap-3">
+							<div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-kumo-brand text-white">
+								<BrainIcon size={20} weight="bold" />
+							</div>
+							<div className="min-w-0">
+								<h1 className="truncate text-base font-semibold">Pi agent</h1>
+								{menuOpen ? (
+									<SessionMenu sessions={sessions} session={session} onOpen={openSession} onNew={newSession} onSignOut={onSignOut} />
+								) : (
+									<button
+										type="button"
+										aria-haspopup="menu"
+										aria-expanded={false}
+										onClick={() => setMenuOpen(true)}
+										className="flex max-w-xs items-center gap-1 rounded text-xs text-kumo-subtle hover:text-kumo-default lg:max-w-sm"
+									>
+										<span className="truncate">
+											{sessions.find((item) => item.id === session)?.title || `Session ${session.slice(0, 8)}`}
+										</span>
+										<CaretDownIcon size={12} />
+									</button>
+								)}
+							</div>
+						</div>
+						<div className="flex shrink-0 items-center gap-1.5">
+							<Badge variant="secondary" className="hidden sm:inline-flex">
+								{(model?.modelId ?? DEFAULT_MODEL).split('/').at(-1)}
+							</Badge>
+							<Badge variant={connected ? 'success' : 'secondary'}>
+								{connected ? 'Live' : status === 'connecting' ? 'Connecting' : 'Reconnecting'}
+							</Badge>
+							<Button
+								variant="ghost"
+								shape="square"
+								aria-label="Tools"
+								aria-expanded={toolsOpen}
+								onClick={() => setToolsOpen((open) => !open)}
+								icon={<WrenchIcon size={16} />}
+							/>
+							<Button variant="ghost" shape="square" aria-label="New session" onClick={newSession} icon={<PlusIcon size={16} />} />
+							<ModeToggle />
+						</div>
+					</div>
+				</header>
+
+				<main ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto">
+					<div className="mx-auto max-w-3xl space-y-5 px-5 py-6">
+						{empty ? (
+							<div className="py-10 sm:py-16">
+								<Empty
+									icon={<BrainIcon size={32} />}
+									title="Ask Pi something that needs a tool"
+									description="Tool calls and results stream in as they happen."
+								/>
+								<div className="mt-6 flex flex-wrap justify-center gap-2">
+									{SUGGESTIONS.map((suggestion) => (
+										<Button
+											key={suggestion.label}
+											variant="secondary"
+											size="sm"
+											icon={suggestion.icon}
+											disabled={!connected}
+											onClick={() => setPrompt(suggestion.value)}
+										>
+											{suggestion.label}
+										</Button>
+									))}
+								</div>
+							</div>
+						) : null}
+
+						{earlier ? (
+							<div className="flex justify-center">
+								<Button variant="ghost" size="sm" icon={<ArrowUpIcon size={14} />} loading={loading} onClick={showEarlier}>
+									Load earlier messages
+								</Button>
+							</div>
+						) : null}
+
+						{messages.map((message) => (
+							<Message key={message.id} message={message} runningTools={runningTools} loading={loading} onFillGap={fillGap} />
+						))}
+
+						{live ? <Message message={live} streaming runningTools={runningTools} /> : null}
+
+						{running && !live ? (
+							<div className="flex items-start gap-3">
+								<div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-kumo-brand text-white">
+									<BrainIcon size={17} weight="bold" />
+								</div>
+								<Surface className="rounded-xl px-4 py-3 ring ring-kumo-line">
+									<div className="flex items-center gap-2 text-sm text-kumo-subtle">
+										<GearIcon size={15} className="animate-spin" />
+										{retry
+											? `Retrying: ${retry.error}`
+											: parkedTools.length > 0 && parkedTools.length === runningTools.length
+												? `${parkedTools.join(', ')} waiting`
+												: runningTools.length > 0
+													? `Running ${runningTools.join(', ')}`
+													: 'Waiting for the model'}
+									</div>
+								</Surface>
+							</div>
+						) : null}
+
+						{running_.map((tool) =>
+							tool.output ? (
+								<pre key={tool.callId} className="ml-11 max-h-40 overflow-auto rounded-lg bg-kumo-elevated p-2.5 text-xs">
+									{tool.output}
+								</pre>
+							) : null,
+						)}
+
+						{queued > 0 ? <p className="ml-11 text-xs text-kumo-subtle">{queued} queued behind this run</p> : null}
+
+						{error ? (
+							<div role="alert" className="rounded-xl bg-kumo-danger/10 px-4 py-3 text-sm text-kumo-danger">
+								{error}
+							</div>
+						) : null}
+
+						<div ref={endRef} />
+					</div>
+				</main>
+
+				<div className="shrink-0 border-t border-kumo-line bg-kumo-base">
+					<form
+						onSubmit={(event) => {
+							event.preventDefault();
+							submit();
+						}}
+						className="mx-auto max-w-3xl px-5 pt-4"
+					>
+						<div className="flex items-end gap-3 rounded-xl border border-kumo-line bg-kumo-base p-3 shadow-sm transition-shadow focus-within:border-transparent focus-within:ring-2 focus-within:ring-kumo-ring">
+							<InputArea
+								value={prompt}
+								onValueChange={setPrompt}
+								onKeyDown={(event) => {
+									if (event.key === 'Enter' && !event.shiftKey) {
+										event.preventDefault();
+										submit();
+									}
+								}}
+								placeholder={running ? 'Queue a follow-up, or steer the running turn' : 'Ask Pi to use a tool'}
+								aria-label="Message Pi"
+								disabled={!connected}
+								rows={2}
+								className="flex-1 !bg-transparent !shadow-none !ring-0 !outline-none focus:!ring-0"
+							/>
+							{running ? (
+								<div className="mb-0.5 flex gap-1.5">
+									<Button
+										type="button"
+										variant="secondary"
+										size="sm"
+										aria-label="Steer"
+										disabled={prompt.trim() === ''}
+										onClick={() => submit('steer')}
+									>
+										Steer
+									</Button>
+									<Button
+										type="button"
+										variant="secondary"
+										shape="square"
+										aria-label="Stop"
+										onClick={abort}
+										icon={<StopIcon size={18} weight="fill" />}
+									/>
+								</div>
+							) : (
+								<Button
+									type="submit"
+									variant="primary"
+									shape="square"
+									aria-label="Send message"
+									disabled={!connected || prompt.trim() === ''}
+									icon={<PaperPlaneRightIcon size={18} />}
+									className="mb-0.5"
+								/>
+							)}
+						</div>
+					</form>
+					<div className="flex items-center justify-center gap-2 px-5 py-3">
+						<span className="hidden text-[10px] text-kumo-inactive sm:inline">Enter to send · Shift+Enter for a new line</span>
+						<span className="hidden text-kumo-line sm:inline">·</span>
+						<PoweredByCloudflare href="https://developers.cloudflare.com/agents/" />
+					</div>
+				</div>
+			</section>
+
+			{toolsOpen ? <Sidebar tools={catalog} activeTools={runningTools} onClose={() => setToolsOpen(false)} /> : null}
+		</div>
+	);
+}
+
+/** Asks for the access token, which the page cannot guess. */
+function TokenForm({ error, onSubmit }: { error?: string; onSubmit: (token: string) => void }) {
+	const [token, setToken] = useState('');
+	return (
+		<div className="grid min-h-dvh place-items-center bg-kumo-elevated px-5 text-kumo-default">
+			<Surface className="w-full max-w-sm rounded-2xl p-6 ring ring-kumo-line">
+				<div className="flex size-10 items-center justify-center rounded-xl bg-kumo-brand text-white">
+					<LockKeyIcon size={20} weight="bold" />
+				</div>
+				<h1 className="mt-4 text-base font-semibold">Pi agent</h1>
+				<p className="mt-1 text-sm text-kumo-subtle">This agent is private. Enter its access token to continue.</p>
+				<form
+					onSubmit={(event) => {
+						event.preventDefault();
+						const value = token.trim();
+						if (value) onSubmit(value);
+					}}
+					className="mt-4"
+				>
+					<input
+						type="password"
+						value={token}
+						onChange={(event) => setToken(event.target.value)}
+						autoFocus
+						autoComplete="off"
+						spellCheck={false}
+						placeholder="Access token"
+						aria-label="Access token"
+						className="w-full rounded-lg border border-kumo-line bg-kumo-base px-3 py-2 text-sm focus:ring-2 focus:ring-kumo-ring focus:outline-none"
+					/>
+					{error ? (
+						<p role="alert" className="mt-2 text-sm text-kumo-danger">
+							{error}
+						</p>
+					) : null}
+					<Button type="submit" variant="primary" className="mt-4 w-full" disabled={token.trim() === ''}>
+						Continue
+					</Button>
+				</form>
+			</Surface>
+		</div>
+	);
+}
+
+/** Whether the page may talk to the agent: the access token, once the Worker accepted it. */
+type Access =
+	| { readonly state: 'form'; readonly error?: string }
+	| { readonly state: 'checking'; readonly token: string }
+	| { readonly state: 'ok'; readonly token: string };
+
+function App() {
+	const [access, setAccess] = useState<Access>(() => {
+		const token = initialToken();
+		return token === null ? { state: 'form' } : { state: 'checking', token };
+	});
+
+	// A token is checked before any socket opens: a refused one would only
+	// show as a socket that never connects.
+	useEffect(() => {
+		if (access.state !== 'checking') return;
+		let current = true;
+		verifyToken(access.token)
+			.then((accepted) => {
+				if (!current) return;
+				if (accepted) {
+					storeToken(access.token);
+					setAccess({ state: 'ok', token: access.token });
+				} else {
+					clearToken();
+					setAccess({ state: 'form', error: 'The server refused this access token.' });
+				}
+			})
+			.catch(() => {
+				if (current) setAccess({ state: 'form', error: 'Could not reach the server. Try again.' });
+			});
+		return () => {
+			current = false;
+		};
+	}, [access]);
+
+	if (access.state !== 'ok') {
+		if (access.state === 'checking') {
+			return <div className="grid min-h-dvh place-items-center bg-kumo-elevated text-sm text-kumo-subtle">Checking the access token…</div>;
+		}
+		return <TokenForm error={access.error} onSubmit={(token) => setAccess({ state: 'checking', token })} />;
+	}
+
+	return (
+		<Chat
+			token={access.token}
+			onSignOut={() => {
+				clearToken();
+				setAccess({ state: 'form' });
+			}}
+		/>
+	);
+}
+
+const root = document.getElementById('root');
+if (!root) throw new Error('Missing #root element');
+createRoot(root).render(<App />);

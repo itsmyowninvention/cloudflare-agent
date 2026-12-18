@@ -3,10 +3,13 @@
 	"version": "0.0.0",
 	"private": true,
 	"scripts": {
-		"deploy": "wrangler deploy",
-		"dev": "wrangler dev",
-		"start": "wrangler dev",
+		"deploy": "vite build && wrangler deploy",
+		"dev": "vite dev",
+		"start": "vite dev",
+		"build": "vite build",
+		"preview": "vite preview",
 		"test": "vitest",
+		"typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.client.json && tsc --noEmit -p test/tsconfig.json",
 		"cf-typegen": "wrangler types",
 		"format": "prettier --write .",
 		"format:check": "prettier --check .",
@@ -16,21 +19,34 @@
 		"*": "prettier --ignore-unknown --write"
 	},
 	"devDependencies": {
+		"@cloudflare/vite-plugin": "^1.72.3",
 		"@cloudflare/vitest-plugin": "^1.4.3",
+		"@tailwindcss/vite": "^4.3.5",
 		"@types/node": "^26.6.12",
+		"@types/react": "^19.3.4",
+		"@types/react-dom": "^19.3.0",
+		"@vitejs/plugin-react": "^6.3.1",
 		"husky": "^9.1.7",
 		"lint-staged": "^17.7.0",
 		"prettier": "^3.10.3",
+		"tailwindcss": "^4.3.5",
 		"typescript": "^5.5.2",
+		"vite": "^8.4.4",
 		"vitest": "~5.0.3",
 		"wrangler": "^4.175.0"
 	},
 	"dependencies": {
 		"@cloudflare/computer": "^0.11.5",
+		"@cloudflare/kumo": "^2.22.0",
 		"@earendil-works/chord": "^1.10.0",
 		"@earendil-works/pi-ai": "^1.10.0",
 		"@earendil-works/pi-durable": "^1.10.0",
 		"@earendil-works/pi-schema": "^1.10.0",
-		"agents": "^0.37.0"
+		"@phosphor-icons/react": "^2.1.10",
+		"@streamdown/code": "^1.1.1",
+		"agents": "^0.37.0",
+		"react": "^19.3.1",
+		"react-dom": "^19.3.1",
+		"streamdown": "^2.8.3"
 	}
 }

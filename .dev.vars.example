@@ -2,7 +2,8 @@
 # for example: openssl rand -hex 32
 #
 # Every request to an agent must carry this token, as an `Authorization: Bearer <token>`
-# header, or as a `?token=<token>` query parameter for WebSocket clients.
+# header, or as a `?token=<token>` query parameter for WebSocket clients. The page asks
+# for it on its first visit, or takes it from a `/?token=<token>` link, and remembers it.
 #
 # For the deployed Worker, set the same secret with: npx wrangler secret put AGENT_TOKEN
 AGENT_TOKEN=

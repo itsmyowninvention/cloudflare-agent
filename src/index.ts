@@ -1,6 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
 import { Workspace } from '@cloudflare/computer';
-import { createPiTools } from '@cloudflare/computer/tools/pi-ai';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { createRegistry, Harness } from '@earendil-works/pi-durable';
 import { PiHarness } from 'agents/harness/pi';
@@ -8,13 +7,12 @@ import { Lifecycle } from 'agents/lifecycle';
 import { createAI } from 'agents/models/pi-ai';
 import { routeAgentRequest } from 'agents/routing';
 import { WebSockets } from 'agents/websockets';
+import { DEFAULT_MODEL } from './config';
+import { PiSessionSockets } from './sockets';
+import { createWorkspaceTools } from './workspace';
 
-/**
- * The Workers AI model a new agent starts with. GLM-4.7-Flash runs on the Workers
- * Free plan; larger models such as `@cf/zai-org/glm-5.3` need the Workers Paid plan.
- * Other ids: https://developers.cloudflare.com/ai/models/
- */
-const DEFAULT_MODEL = '@cf/zai-org/glm-4.7-flash';
+const PREAMBLE =
+	'You are a concise assistant. You have a durable workspace at /workspace: read, write, edit, delete, list (ls), find and grep files there. Paths are absolute. Use tools whenever they can answer the request, and explain their results plainly.';
 
 /**
  * Refuses a request that does not carry the `AGENT_TOKEN` secret, as a Bearer token or,
@@ -45,19 +43,10 @@ export class Assistant extends DurableObject<Env> {
 	// Harness: the Pi agent loop, with the workspace as its tools
 	readonly harness = new PiHarness({
 		harness: ({ storage, context, instrument }) => {
-			const { tools, execute } = createPiTools({ workspace: this.workspace });
 			this.registry.install({
 				name: 'workspace',
-				tools: tools.map((tool) => ({
-					...tool,
-					async execute(args, api, ctx) {
-						const { content, isError } = await execute(
-							{ id: api.callId, name: tool.name, arguments: args },
-							{ abortSignal: ctx.abortSignal },
-						);
-						return { output: content, isError };
-					},
-				})),
+				sections: [{ key: 'preamble', render: () => PREAMBLE, tag: false }],
+				tools: createWorkspaceTools(this.workspace),
 			});
 			const models = createModels();
 			models.setProvider(this.ai.provider);
@@ -68,22 +57,23 @@ export class Assistant extends DurableObject<Env> {
 		tracing: { exporter: this.env.OTLP },
 	});
 
-	// Capability: clients send prompts and get replies over WebSockets
-	readonly webSockets = new WebSockets({
-		handlers: {
-			onMessage: async (connection, message) => {
-				const { text } = await this.harness.prompt(String(message));
-				connection.send(text ?? '');
-			},
-		},
-	});
+	// App glue: the session protocol of `sockets.ts`, on each WebSocket
+	readonly sockets = new PiSessionSockets(this.harness, this.registry, (tag) => this.ctx.getWebSockets(tag));
 
-	// Runtime: the Lifecycle starts the harness and the capabilities, and
+	// Capability: clients follow a session and send commands over WebSockets
+	readonly webSockets = new WebSockets(this.sockets.options());
+
+	// Runtime: the Lifecycle starts the capabilities and the harness, and
 	// handles the object's fetch, alarm, and WebSocket events
-	readonly lifecycle = Lifecycle.install(this).use(this.harness).use(this.webSockets);
+	readonly lifecycle = Lifecycle.install(this).use(this.webSockets).use(this.harness);
 
-	// A POST sends a prompt and waits for the answer. A DELETE starts a new context, so
-	// the model no longer sees the earlier entries. Anything else returns the transcript.
+	/** Host startup, after the harness has opened pi. Watches live in memory, so sockets that outlived the last isolate get new ones. */
+	async onStart(): Promise<void> {
+		await this.sockets.reattach();
+	}
+
+	// Plain HTTP, for scripts: a POST sends a prompt and waits for the answer, a DELETE
+	// starts a new context, and anything else returns the transcript.
 	async onRequest(request: Request): Promise<Response> {
 		if (request.method === 'DELETE') {
 			await this.harness.session().reset();
@@ -105,6 +95,12 @@ export default {
 	async fetch(request, env): Promise<Response> {
 		// Both hooks: one unchecked, and that kind of request reaches every agent unauthenticated.
 		const check = (req: Request) => checkAgentToken(req, env.AGENT_TOKEN);
+		if (new URL(request.url).pathname === '/api/session') {
+			// A fresh session id for the page to open its WebSocket against, and the
+			// model it will run on. The page also uses it to check its token.
+			const refused = check(request);
+			return refused ?? Response.json({ session: crypto.randomUUID(), model: DEFAULT_MODEL });
+		}
 		return (
 			(await routeAgentRequest(request, env, { onBeforeConnect: check, onBeforeRequest: check })) ??
 			new Response('Not found', { status: 404 })

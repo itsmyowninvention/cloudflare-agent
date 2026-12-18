@@ -38,6 +38,7 @@
 		"skipLibCheck": true,
 		"types": ["./worker-configuration.d.ts", "node"]
 	},
-	"exclude": ["test"],
+	/* The Worker. src/access.ts and src/sessions.ts are the page's, and are checked by tsconfig.client.json. */
+	"exclude": ["test", "src/access.ts", "src/sessions.ts"],
 	"include": ["worker-configuration.d.ts", "src/**/*.ts"]
 }
