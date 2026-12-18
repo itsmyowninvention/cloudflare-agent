@@ -1,6 +1,7 @@
 import { env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { describe, it, expect } from 'vitest';
 import handler from '../src/index';
+import { DEFAULT_MODEL_NAME } from '../src/config';
 
 // For now, you'll need to do something like this to get a correctly-typed
 // `Request` to pass to `worker.fetch()`.
@@ -57,7 +58,7 @@ describe('Pi agent worker', () => {
 		const response = await fetchHandler(request, { ...env, AGENT_TOKEN: TOKEN }, ctx);
 		await waitOnExecutionContext(ctx);
 		expect(response.status).toBe(200);
-		expect(await response.json()).toEqual({ session: expect.any(String), model: 'zai-coding-cn/glm-5.3' });
+		expect(await response.json()).toEqual({ session: expect.any(String), model: DEFAULT_MODEL_NAME });
 	});
 
 	it('forwards an agent request that carries the token', async () => {
