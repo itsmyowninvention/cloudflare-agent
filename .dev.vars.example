@@ -1,0 +1,8 @@
+# Copy this file to .dev.vars (which is gitignored) and set the value to a random secret,
+# for example: openssl rand -hex 32
+#
+# Every request to an agent must carry this token, as an `Authorization: Bearer <token>`
+# header, or as a `?token=<token>` query parameter for WebSocket clients.
+#
+# For the deployed Worker, set the same secret with: npx wrangler secret put AGENT_TOKEN
+AGENT_TOKEN=
