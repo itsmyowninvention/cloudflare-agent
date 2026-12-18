@@ -6,7 +6,7 @@ import type { PiModel } from 'agents/harness/pi';
  * `ZAI_CODING_CN_API_KEY` secret. The provider also lists `glm-5.4` and
  * `glm-5.3-flash`.
  */
-export const DEFAULT_MODEL: PiModel = { provider: 'zai-coding-cn', id: 'glm-5.3' };
+export const DEFAULT_MODEL: PiModel = { provider: 'zai-coding-cn', id: 'glm-5.4' };
 
 /** `DEFAULT_MODEL` as one word, `provider/model`, for the page to show. */
 export const DEFAULT_MODEL_NAME = `${DEFAULT_MODEL.provider}/${DEFAULT_MODEL.id}`;
