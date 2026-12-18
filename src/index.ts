@@ -1,18 +1,21 @@
 import { DurableObject } from 'cloudflare:workers';
 import { Workspace } from '@cloudflare/computer';
-import { createModels } from '@earendil-works/pi-ai/models';
-import { createRegistry, Harness } from '@earendil-works/pi-durable';
+import { createModels, type MutableModels } from '@earendil-works/pi-ai/models';
+import { zaiCodingCnProvider } from '@earendil-works/pi-ai/providers/zai-coding-cn';
+import { createRegistry, Harness, type AgentState } from '@earendil-works/pi-durable';
 import { PiHarness } from 'agents/harness/pi';
 import { Lifecycle } from 'agents/lifecycle';
-import { createAI } from 'agents/models/pi-ai';
 import { routeAgentRequest } from 'agents/routing';
 import { WebSockets } from 'agents/websockets';
-import { DEFAULT_MODEL } from './config';
+import { DEFAULT_MODEL, DEFAULT_MODEL_NAME } from './config';
 import { PiSessionSockets } from './sockets';
 import { createWorkspaceTools } from './workspace';
 
 const PREAMBLE =
 	'You are a concise assistant. You have a durable workspace at /workspace: read, write, edit, delete, list (ls), find and grep files there. Paths are absolute. Use tools whenever they can answer the request, and explain their results plainly.';
+
+/** The binding pi-ai's Zhipu provider asks for its key by. */
+const KEY_BINDING = 'ZAI_CODING_CN_API_KEY';
 
 /**
  * Refuses a request that does not carry the `AGENT_TOKEN` secret, as a Bearer token or,
@@ -32,10 +35,10 @@ function checkAgentToken(request: Request, token: string): Response | undefined 
 }
 
 export class Assistant extends DurableObject<Env> {
-	// Workers AI models, through the AI binding
-	readonly ai = createAI({ binding: this.env.AI });
 	// Pi's tools and prompt sections. Create one per object.
 	readonly registry = createRegistry();
+	// The models pi may run, as the harness factory opens them.
+	#models!: MutableModels;
 
 	// Tools: a durable filesystem in the object's SQLite database
 	readonly workspace = new Workspace({ storage: this.ctx.storage });
@@ -48,11 +51,24 @@ export class Assistant extends DurableObject<Env> {
 				sections: [{ key: 'preamble', render: () => PREAMBLE, tag: false }],
 				tools: createWorkspaceTools(this.workspace),
 			});
-			const models = createModels();
-			models.setProvider(this.ai.provider);
+			const models = createModels({
+				// pi-ai reads a provider's key from process.env by default. A Worker
+				// keeps it in a binding, so answer with the one the provider names.
+				authContext: {
+					env: async (name) => (name === KEY_BINDING ? this.env.ZAI_CODING_CN_API_KEY : undefined),
+					fileExists: async () => false,
+				},
+			});
+			// The user's Zhipu coding plan, called directly: AI Gateway lists no
+			// provider for Zhipu, so it cannot hold the key or carry the requests.
+			models.setProvider(zaiCodingCnProvider());
+			if (models.getModel(DEFAULT_MODEL.provider, DEFAULT_MODEL.id) === undefined) {
+				throw new Error(`${DEFAULT_MODEL_NAME} is not a model its provider lists`);
+			}
+			this.#models = models;
 			return Harness.open(storage, instrument({ models, registry: this.registry }), context);
 		},
-		defaults: { model: this.ai(DEFAULT_MODEL) },
+		defaults: { model: DEFAULT_MODEL },
 		// Pi's runs, model requests, and tool calls as spans in the Agents view
 		tracing: { exporter: this.env.OTLP },
 	});
@@ -70,6 +86,7 @@ export class Assistant extends DurableObject<Env> {
 	/** Host startup, after the harness has opened pi. Watches live in memory, so sockets that outlived the last isolate get new ones. */
 	async onStart(): Promise<void> {
 		await this.sockets.reattach();
+		await this.#followAvailableModels();
 	}
 
 	// Plain HTTP, for scripts: a POST sends a prompt and waits for the answer, a DELETE
@@ -89,6 +106,23 @@ export class Assistant extends DurableObject<Env> {
 		const { status, text } = await this.harness.prompt(prompt);
 		return Response.json({ status, text });
 	}
+
+	/**
+	 * A session keeps the model it started with. Point it at the default again
+	 * when no provider lists that model, as after this Worker stopped calling
+	 * the provider it names.
+	 */
+	async #followAvailableModels(): Promise<void> {
+		for (const { id } of await this.harness.sessions.list()) {
+			const session = this.harness.session(id);
+			const watch = await session.watch();
+			const named = (watch.value.docs['pi.agent'] as AgentState | undefined)?.model;
+			await watch.stop();
+			if (named !== undefined && this.#models.getModel(named.provider, named.modelId) === undefined) {
+				await session.setModel(DEFAULT_MODEL);
+			}
+		}
+	}
 }
 
 export default {
@@ -99,7 +133,7 @@ export default {
 			// A fresh session id for the page to open its WebSocket against, and the
 			// model it will run on. The page also uses it to check its token.
 			const refused = check(request);
-			return refused ?? Response.json({ session: crypto.randomUUID(), model: DEFAULT_MODEL });
+			return refused ?? Response.json({ session: crypto.randomUUID(), model: DEFAULT_MODEL_NAME });
 		}
 		return (
 			(await routeAgentRequest(request, env, { onBeforeConnect: check, onBeforeRequest: check })) ??

@@ -29,13 +29,6 @@
 	},
 	"upload_source_maps": true,
 	/**
-	 * Workers AI binding: the models the Pi harness runs on.
-	 * https://developers.cloudflare.com/agents/models/pi-ai/
-	 */
-	"ai": {
-		"binding": "AI",
-	},
-	/**
 	 * OTLP binding: Pi runs are sent to the Agents view as spans.
 	 * https://developers.cloudflare.com/agents/runtime/observability/tracing/
 	 */
@@ -55,12 +48,15 @@
 	},
 	/**
 	 * Secrets
-	 * The token every request to an agent must carry. Set it with
-	 * `npx wrangler secret put AGENT_TOKEN`, and in `.dev.vars` for local development.
+	 * AGENT_TOKEN: the token every request to an agent must carry.
+	 * ZAI_CODING_CN_API_KEY: the key of the Zhipu coding plan the agent's model
+	 * runs on. AI Gateway has no provider for Zhipu, so the Worker calls it directly.
+	 * Set each with `npx wrangler secret put <NAME>`, and in `.dev.vars` for local
+	 * development.
 	 * https://developers.cloudflare.com/workers/wrangler/configuration/#secrets-configuration-property
 	 */
 	"secrets": {
-		"required": ["AGENT_TOKEN"],
+		"required": ["AGENT_TOKEN", "ZAI_CODING_CN_API_KEY"],
 	},
 	/**
 	 * Smart Placement

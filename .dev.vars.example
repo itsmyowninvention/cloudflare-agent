@@ -7,3 +7,9 @@
 #
 # For the deployed Worker, set the same secret with: npx wrangler secret put AGENT_TOKEN
 AGENT_TOKEN=
+
+# The key of the Zhipu coding plan (open.bigmodel.cn) the agent's model runs on. The
+# Worker calls Zhipu directly, as AI Gateway has no provider for it.
+#
+# For the deployed Worker: npx wrangler secret put ZAI_CODING_CN_API_KEY
+ZAI_CODING_CN_API_KEY=

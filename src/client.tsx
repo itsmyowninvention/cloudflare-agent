@@ -25,7 +25,6 @@ import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Streamdown } from 'streamdown';
 import { clearToken, initialToken, socketQuery, storeToken, verifyToken } from './access';
-import { DEFAULT_MODEL } from './config';
 import type { ToolInfo, TranscriptMessage, TranscriptPart } from './protocol';
 import { loadSessions, renameSession, saveSessions, touchSession, type SessionInfo } from './sessions';
 import { usePiSession } from './use-pi-session';
@@ -407,7 +406,16 @@ function SessionMenu({
 	);
 }
 
-function Chat({ token, onSignOut }: { token: string; onSignOut: () => void }) {
+function Chat({
+	token,
+	defaultModel,
+	onSignOut,
+}: {
+	token: string;
+	/** The model a new session runs on, as `provider/model`, until the session says its own. */
+	defaultModel: string;
+	onSignOut: () => void;
+}) {
 	const [session, setSession] = useState(currentSession);
 	const [sessions, setSessions] = useState(loadSessions);
 	const [menuOpen, setMenuOpen] = useState(false);
@@ -554,7 +562,7 @@ function Chat({ token, onSignOut }: { token: string; onSignOut: () => void }) {
 						</div>
 						<div className="flex shrink-0 items-center gap-1.5">
 							<Badge variant="secondary" className="hidden sm:inline-flex">
-								{(model?.modelId ?? DEFAULT_MODEL).split('/').at(-1)}
+								{model?.modelId ?? defaultModel.split('/').at(-1)}
 							</Badge>
 							<Badge variant={connected ? 'success' : 'secondary'}>
 								{connected ? 'Live' : status === 'connecting' ? 'Connecting' : 'Reconnecting'}
@@ -768,11 +776,11 @@ function TokenForm({ error, onSubmit }: { error?: string; onSubmit: (token: stri
 	);
 }
 
-/** Whether the page may talk to the agent: the access token, once the Worker accepted it. */
+/** Whether the page may talk to the agent: the access token, once the Worker accepted it, and the model it named. */
 type Access =
 	| { readonly state: 'form'; readonly error?: string }
 	| { readonly state: 'checking'; readonly token: string }
-	| { readonly state: 'ok'; readonly token: string };
+	| { readonly state: 'ok'; readonly token: string; readonly model: string };
 
 function App() {
 	const [access, setAccess] = useState<Access>(() => {
@@ -786,11 +794,11 @@ function App() {
 		if (access.state !== 'checking') return;
 		let current = true;
 		verifyToken(access.token)
-			.then((accepted) => {
+			.then((model) => {
 				if (!current) return;
-				if (accepted) {
+				if (model !== null) {
 					storeToken(access.token);
-					setAccess({ state: 'ok', token: access.token });
+					setAccess({ state: 'ok', token: access.token, model });
 				} else {
 					clearToken();
 					setAccess({ state: 'form', error: 'The server refused this access token.' });
@@ -814,6 +822,7 @@ function App() {
 	return (
 		<Chat
 			token={access.token}
+			defaultModel={access.model}
 			onSignOut={() => {
 				clearToken();
 				setAccess({ state: 'form' });

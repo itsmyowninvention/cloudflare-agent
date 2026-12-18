@@ -42,6 +42,24 @@ describe('Pi agent worker', () => {
 		expect(response.status).toBe(401);
 	});
 
+	it('refuses /api/session without the token and names the model with it', async () => {
+		const refused = await fetchHandler(
+			new IncomingRequest('https://example.com/api/session'),
+			{ ...env, AGENT_TOKEN: TOKEN },
+			createExecutionContext(),
+		);
+		expect(refused.status).toBe(401);
+
+		const request = new IncomingRequest('https://example.com/api/session', {
+			headers: { Authorization: `Bearer ${TOKEN}` },
+		});
+		const ctx = createExecutionContext();
+		const response = await fetchHandler(request, { ...env, AGENT_TOKEN: TOKEN }, ctx);
+		await waitOnExecutionContext(ctx);
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({ session: expect.any(String), model: 'zai-coding-cn/glm-5.3' });
+	});
+
 	it('forwards an agent request that carries the token', async () => {
 		const request = new IncomingRequest(AGENT_URL, {
 			headers: { Authorization: `Bearer ${TOKEN}` },

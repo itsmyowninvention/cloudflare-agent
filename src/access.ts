@@ -39,10 +39,16 @@ export function socketQuery(token: string): Record<string, string> {
 /**
  * Whether the Worker accepts `token`, asked the way a browser can: any agent
  * request without it is refused with 401 before it reaches an agent.
+ *
+ * Resolves with the model a new session runs on, as `provider/model`, or with
+ * null when the Worker refuses the token.
  */
-export async function verifyToken(token: string): Promise<boolean> {
+export async function verifyToken(token: string): Promise<string | null> {
 	const response = await fetch('/api/session', {
 		headers: { Authorization: `Bearer ${token}` },
 	});
-	return response.ok;
+	if (response.status === 401) return null;
+	if (!response.ok) throw new Error(`The Worker answered ${response.status}`);
+	const body = (await response.json()) as { model?: unknown };
+	return typeof body.model === 'string' ? body.model : '';
 }

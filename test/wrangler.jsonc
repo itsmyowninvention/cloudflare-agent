@@ -3,9 +3,6 @@
 	"main": "worker.ts",
 	"compatibility_date": "2026-12-10",
 	"compatibility_flags": ["nodejs_compat"],
-	// The deployed Worker constructs its model provider from this binding. Tests
-	// never call the model: they use the fixture below.
-	"ai": { "binding": "AI", "remote": true },
 	"durable_objects": {
 		"bindings": [
 			{ "name": "Assistant", "class_name": "Assistant" },

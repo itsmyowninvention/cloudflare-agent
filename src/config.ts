@@ -1,6 +1,12 @@
+import type { PiModel } from 'agents/harness/pi';
+
 /**
- * The Workers AI model a new agent starts with. GLM-4.7-Flash runs on the Workers
- * Free plan; larger models such as `@cf/zai-org/glm-5.3` need the Workers Paid plan.
- * Other ids: https://developers.cloudflare.com/ai/models/
+ * The model a new agent starts with, on the user's Zhipu coding plan: pi-ai's
+ * `zai-coding-cn` provider, which calls open.bigmodel.cn with the
+ * `ZAI_CODING_CN_API_KEY` secret. The provider also lists `glm-5.4` and
+ * `glm-5.3-flash`.
  */
-export const DEFAULT_MODEL = '@cf/zai-org/glm-4.7-flash';
+export const DEFAULT_MODEL: PiModel = { provider: 'zai-coding-cn', id: 'glm-5.3' };
+
+/** `DEFAULT_MODEL` as one word, `provider/model`, for the page to show. */
+export const DEFAULT_MODEL_NAME = `${DEFAULT_MODEL.provider}/${DEFAULT_MODEL.id}`;
