@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { PiSessionMirror } from './mirror';
 import { PiCommandOutbox } from './outbox';
 import { EMPTY_VIEW } from './view';
-import type { ClientMessage, ServerMessage, SessionView, ToolInfo } from './protocol';
+import type { ClientMessage, ModelInfo, ServerMessage, SessionView, ToolInfo } from './protocol';
 
 export type ConnectionStatus = 'connecting' | 'open' | 'closed';
 
@@ -12,6 +12,8 @@ type State = SessionView & {
 	readonly status: ConnectionStatus;
 	/** Every registered tool, from the server's hello. */
 	readonly catalog: readonly ToolInfo[];
+	/** Every model the session can switch to, from the server's hello. */
+	readonly models: readonly ModelInfo[];
 	/** A page of earlier or missing messages is loading. */
 	readonly loading: boolean;
 };
@@ -20,6 +22,7 @@ const INITIAL_STATE: State = {
 	...EMPTY_VIEW,
 	status: 'connecting',
 	catalog: [],
+	models: [],
 	loading: false,
 };
 
@@ -72,7 +75,7 @@ export function usePiSession(object: string, query: Record<string, string>) {
 			mirror.receive(message);
 			switch (message.type) {
 				case 'hello':
-					setState((current) => ({ ...current, catalog: message.tools }));
+					setState((current) => ({ ...current, catalog: message.tools, models: message.models }));
 					return;
 				case 'error':
 					setState((current) => ({ ...current, error: message.message }));
@@ -124,6 +127,9 @@ export function usePiSession(object: string, query: Record<string, string>) {
 
 	const reset = useCallback(() => send({ type: 'reset', id: crypto.randomUUID() }), [send]);
 
+	/** Change the session's model. Its next request goes to the new one. */
+	const setModel = useCallback((model: ModelInfo) => send({ type: 'model', id: crypto.randomUUID(), model }), [send]);
+
 	/** Run one page load of this object's mirror, showing `loading` meanwhile. */
 	const load = useCallback(
 		(loading: Promise<void>) => {
@@ -147,7 +153,7 @@ export function usePiSession(object: string, query: Record<string, string>) {
 	/** Load the next page of messages a `gap` message stands for. */
 	const fillGap = useCallback((gap: { after: EntryId; upTo: EntryId }) => load(mirror.fillGap(gap)), [load, mirror]);
 
-	return { ...state, submit, abort, reset, loadEarlier, fillGap };
+	return { ...state, submit, abort, reset, setModel, loadEarlier, fillGap };
 }
 
 function createMirror(setState: (update: (current: State) => State) => void): PiSessionMirror {

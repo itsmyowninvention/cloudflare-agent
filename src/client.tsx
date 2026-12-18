@@ -4,6 +4,7 @@ import {
 	BrainIcon,
 	CaretDownIcon,
 	CheckCircleIcon,
+	CheckIcon,
 	FilePlusIcon,
 	GearIcon,
 	LockKeyIcon,
@@ -25,7 +26,7 @@ import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Streamdown } from 'streamdown';
 import { clearToken, initialToken, socketQuery, storeToken, verifyToken } from './access';
-import type { ToolInfo, TranscriptMessage, TranscriptPart } from './protocol';
+import type { ModelInfo, ToolInfo, TranscriptMessage, TranscriptPart } from './protocol';
 import { loadSessions, renameSession, saveSessions, touchSession, type SessionInfo } from './sessions';
 import { usePiSession } from './use-pi-session';
 import './styles.css';
@@ -331,19 +332,27 @@ function Sidebar({ tools, activeTools, onClose }: { tools: readonly ToolInfo[]; 
 }
 
 /**
- * The sessions this browser opened, newest first, to go back to one. Each is
- * its own agent, so the Worker still has the transcript.
+ * The menu under the session's title: the sessions this browser opened, newest
+ * first, to go back to one (each is its own agent, so the Worker still has the
+ * transcript), the models to switch the session to, and a way out.
  */
 function SessionMenu({
 	sessions,
 	session,
+	models,
+	currentModel,
 	onOpen,
+	onPick,
 	onNew,
 	onSignOut,
 }: {
 	sessions: readonly SessionInfo[];
 	session: string;
+	models: readonly ModelInfo[];
+	/** The session's model, as `provider/model`, until it says its own. */
+	currentModel: string;
 	onOpen: (id: string) => void;
+	onPick: (model: ModelInfo) => void;
 	onNew: () => void;
 	onSignOut: () => void;
 }) {
@@ -395,6 +404,26 @@ function SessionMenu({
 						</button>
 					))
 				)}
+				<div className="mt-1 border-t border-kumo-line pt-1">
+					<p className="px-3 pt-1 pb-0.5 text-[10px] font-semibold tracking-wide text-kumo-inactive uppercase">Model</p>
+					{models.map((item) => {
+						const key = `${item.provider}/${item.id}`;
+						return (
+							<button
+								key={key}
+								type="button"
+								role="menuitem"
+								onClick={() => onPick(item)}
+								className={`flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-kumo-elevated ${
+									key === currentModel ? 'bg-kumo-elevated' : ''
+								}`}
+							>
+								<span className="min-w-0 flex-1 truncate text-xs">{item.name || item.id}</span>
+								{key === currentModel ? <CheckIcon size={14} className="shrink-0 text-kumo-accent" /> : null}
+							</button>
+						);
+					})}
+				</div>
 				<div className="mt-1 flex border-t border-kumo-line pt-1">
 					<Button variant="ghost" size="sm" className="flex-1" icon={<PlusIcon size={14} />} onClick={onNew}>
 						New session
@@ -438,15 +467,19 @@ function Chat({
 		running,
 		tools: running_,
 		catalog,
+		models,
 		queued,
 		retry,
 		model,
 		error,
 		submit: submitPrompt,
 		abort,
+		setModel,
 		loadEarlier,
 		fillGap,
 	} = usePiSession(session, socketQuery(token));
+	// Until the session exists and names its model, it runs on the Worker's default.
+	const currentModel = model ? `${model.provider}/${model.modelId}` : defaultModel;
 	const runningTools = running_.map((tool) => tool.name);
 	const parkedTools = running_.filter((tool) => tool.parked).map((tool) => tool.name);
 	const newestId = messages.at(-1)?.id;
@@ -543,7 +576,19 @@ function Chat({
 							<div className="min-w-0">
 								<h1 className="truncate text-base font-semibold">Pi agent</h1>
 								{menuOpen ? (
-									<SessionMenu sessions={sessions} session={session} onOpen={openSession} onNew={newSession} onSignOut={onSignOut} />
+									<SessionMenu
+										sessions={sessions}
+										session={session}
+										models={models}
+										currentModel={currentModel}
+										onOpen={openSession}
+										onPick={(item) => {
+											setMenuOpen(false);
+											setModel(item);
+										}}
+										onNew={newSession}
+										onSignOut={onSignOut}
+									/>
 								) : (
 									<button
 										type="button"

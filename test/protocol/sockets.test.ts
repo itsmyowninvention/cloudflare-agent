@@ -293,4 +293,39 @@ describe('the session WebSocket protocol', () => {
 		expect(notes(client.view().messages, 'missed')).toEqual(numbered('missed', 200));
 		second.close();
 	});
+
+	it('lists the models a session can run on, and switches to one of them', async () => {
+		const name = crypto.randomUUID();
+		const stub = env.PI_HARNESS_TEST.getByName(name);
+		const socket = await connect(name);
+		const client = follow(socket);
+		await client.until(() => client.views() > 0);
+		const hello = client.frames.find((frame) => frame.type === 'hello');
+		if (hello?.type !== 'hello') throw new Error('No hello');
+		// The fixture's faux model, and the second one it adds.
+		expect(hello.models.map((model) => model.id)).toEqual([expect.any(String), 'faux-slow']);
+		const first = hello.models.find((model) => model.id !== 'faux-slow');
+		const second = hello.models.find((model) => model.id === 'faux-slow');
+		if (first === undefined || second === undefined) throw new Error('No models');
+
+		// A session starts on the harness's default, the faux model.
+		const modelOf = async () => JSON.parse(await stub.snapshotView()).model;
+		expect(await modelOf()).toEqual({ provider: first.provider, modelId: first.id });
+
+		socket.send(JSON.stringify({ type: 'model', id: 'm1', model: { provider: 'no-such-provider', id: 'no-such-model' } }));
+		await client.until(() => client.frames.some((frame) => frame.type === 'error'));
+		expect(client.frames.find((frame) => frame.type === 'error')).toMatchObject({ id: 'm1' });
+		expect(await modelOf()).toEqual({ provider: first.provider, modelId: first.id });
+
+		socket.send(JSON.stringify({ type: 'model', id: 'm2', model: { provider: second.provider, id: second.id } }));
+		await client.until(() => client.frames.some((frame) => frame.type === 'result' && frame.id === 'm2'));
+		expect(await modelOf()).toEqual({ provider: second.provider, modelId: second.id });
+		// The client's view shows the change too.
+		await client.until(() => client.view().model?.modelId === second.id);
+
+		// And the next run goes to the new model.
+		const result = await stub.prompt('after the switch');
+		expect(result.text).toBe('echo: after the switch');
+		socket.close();
+	});
 });

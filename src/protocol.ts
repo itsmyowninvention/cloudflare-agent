@@ -1,18 +1,22 @@
 import type { Op } from '@earendil-works/chord/delta';
 import type { JsonValue } from '@earendil-works/pi-ai';
 import type { ConversationView, Cursor, EntryId, EntryQuery, EntryRecord, Page, UserInput } from '@earendil-works/pi-durable';
-import type { PiSessionId, PiWhenBusy } from 'agents/harness/pi';
+import type { PiModel, PiSessionId, PiWhenBusy } from 'agents/harness/pi';
 
 /**
  * This app's WebSocket protocol, served by `sockets.ts`. The harness knows
  * nothing about it: it is one way to put `session.watch()`,
- * `session.entries()`, and `session.submit()` on a socket.
+ * `session.entries()`, `session.submit()`, and `session.setModel()` on a
+ * socket.
  */
 
 export type PiToolInfo = {
 	readonly name: string;
 	readonly description: string;
 };
+
+/** A model a session can run on, as `hello` lists them. */
+export type PiModelInfo = PiModel & { readonly name: string };
 
 /** A page of the session's entries, as `session.entries()` returns it. */
 export type PiEntriesPage = Page<EntryRecord, Cursor>;
@@ -31,6 +35,11 @@ export type PiClientMessage =
 	  }
 	| { readonly type: 'abort'; readonly id?: string }
 	| { readonly type: 'reset'; readonly id?: string; readonly handoff?: string }
+	/**
+	 * Change the session's model, to one of `hello`'s. The next request goes to
+	 * it; the `result` is null, and the view shows the change.
+	 */
+	| { readonly type: 'model'; readonly id?: string; readonly model: PiModel }
 	/**
 	 * Watch the session: the server answers with a `view`, then `ops`. Sent
 	 * each time the socket opens. `from` resumes a transcript the client
@@ -55,6 +64,7 @@ export type PiServerMessage =
 			readonly type: 'hello';
 			readonly session: PiSessionId;
 			readonly tools: readonly PiToolInfo[];
+			readonly models: readonly PiModelInfo[];
 	  }
 	/**
 	 * pi's conversation view for the connection's session, from
@@ -81,6 +91,6 @@ export type PiServerMessage =
 	  }
 	| { readonly type: 'error'; readonly id?: string; readonly message: string };
 
-export type { PiClientMessage as ClientMessage, PiServerMessage as ServerMessage, PiToolInfo as ToolInfo };
+export type { PiClientMessage as ClientMessage, PiServerMessage as ServerMessage, PiToolInfo as ToolInfo, PiModelInfo as ModelInfo };
 export type { PiMessage as TranscriptMessage, PiMessagePart as TranscriptPart } from './transcript';
 export type { PiSessionView as SessionView } from './view';

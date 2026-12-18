@@ -10,6 +10,7 @@ import type {
 import type { Connection, ConnectionContext } from 'agents/lifecycle';
 import type { WebSocketMessage, WebSocketsOptions } from 'agents/websockets';
 import { ROOT_SESSION, type PiHarness, type PiSessionId } from 'agents/harness/pi';
+import type { Models } from '@earendil-works/pi-ai/models';
 import type { PiClientMessage, PiCommandResult, PiServerMessage } from './protocol';
 
 const SESSION_TAG_PREFIX = 'pi-session:';
@@ -89,7 +90,7 @@ function send(socket: WebSocket, message: PiServerMessage): void {
  * the client keeps the rest in a `ConversationTranscript`, which pages
  * earlier entries with `entries` requests (`session.entries()`) and resumes
  * after a reconnect from the newest entry it has. Commands on the socket
- * call `session.submit()`, `abort()`, and `reset()`.
+ * call `session.submit()`, `abort()`, `reset()`, and `setModel()`.
  *
  * Watches live in memory, so the host calls `reattach()` from its `onStart`
  * to give sockets that outlived the last isolate a new watch. A watch also
@@ -99,6 +100,8 @@ function send(socket: WebSocket, message: PiServerMessage): void {
 export class PiSessionSockets {
 	readonly #harness: PiHarness;
 	readonly #registry: RegistryReader;
+	/** The models pi was opened with, for the list sent on connect and the switch. */
+	readonly #models: Pick<Models, 'getModels' | 'getModel'>;
 	readonly #getWebSockets: (tag?: string) => WebSocket[];
 	readonly #watches = new Map<WebSocket, ConversationWatch>();
 	#closed = false;
@@ -107,10 +110,12 @@ export class PiSessionSockets {
 		harness: PiHarness,
 		/** The registry pi was opened with, for the tool list sent on connect. */
 		registry: RegistryReader,
+		models: Pick<Models, 'getModels' | 'getModel'>,
 		getWebSockets: (tag?: string) => WebSocket[],
 	) {
 		this.#harness = harness;
 		this.#registry = registry;
+		this.#models = models;
 		this.#getWebSockets = getWebSockets;
 	}
 
@@ -154,6 +159,7 @@ export class PiSessionSockets {
 				.snapshot()
 				.tools()
 				.map(({ tool }) => ({ name: tool.name, description: tool.description })),
+			models: this.#models.getModels().map((model) => ({ provider: model.provider, id: model.id, name: model.name })),
 		});
 		// The client sends `watch` next, with where its transcript ends.
 	}
@@ -264,6 +270,14 @@ export class PiSessionSockets {
 			case 'reset':
 				await handle.reset(message.handoff);
 				return null;
+			case 'model': {
+				const { provider, id } = message.model;
+				if (this.#models.getModel(provider, id) === undefined) {
+					throw new Error(`No model ${JSON.stringify(message.model)}`);
+				}
+				await handle.setModel({ provider, id });
+				return null;
+			}
 			case 'watch':
 				if (message.from !== undefined && !isEntryId(message.from)) {
 					throw new Error('Invalid from');

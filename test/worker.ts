@@ -1,14 +1,14 @@
 import { BACKGROUND_CONTEXT as BG } from '@earendil-works/chord/context';
 import {
 	fauxAssistantMessage,
-	fauxProvider,
 	fauxText,
 	fauxToolCall,
 	type AssistantMessage,
 	type Message,
 	type TranscriptContext,
 } from '@earendil-works/pi-ai';
-import { createModels } from '@earendil-works/pi-ai/models';
+import { createModels, createProvider } from '@earendil-works/pi-ai/models';
+import { createFauxCore } from '@earendil-works/pi-ai/providers/faux';
 import { ConversationTranscript, createRegistry, Harness, type Extension, type ToolRegistration } from '@earendil-works/pi-durable';
 import { num, obj } from '@earendil-works/pi-schema';
 import { Workspace } from '@cloudflare/computer';
@@ -71,10 +71,12 @@ function script(context: TranscriptContext): AssistantMessage {
  * provider in place of Workers AI and a few tools of its own.
  */
 export class PiHarnessTestObject extends DurableObject<Env> {
-	readonly #faux = fauxProvider({
+	readonly #faux = createFauxCore({
 		tokensPerSecond: 200,
 		tokenSize: { min: 2, max: 4 },
 	});
+	// The Worker's models, over the faux provider, as the constructor sets up.
+	readonly models = createModels();
 	// The Worker's workspace, over the object's SQLite.
 	readonly workspace = new Workspace({ storage: this.ctx.storage });
 	readonly registry = createRegistry();
@@ -85,12 +87,10 @@ export class PiHarnessTestObject extends DurableObject<Env> {
 			if (this.#failOpens) throw new Error('pi failed to open');
 			this.registry.install(this.#testTools());
 			this.registry.install({ name: 'workspace', tools: createWorkspaceTools(this.workspace) });
-			const models = createModels();
-			models.setProvider(this.#faux.provider);
 			return Harness.open(
 				storage,
 				{
-					models,
+					models: this.models,
 					registry: this.registry,
 					onWake,
 					settings: {
@@ -106,7 +106,7 @@ export class PiHarnessTestObject extends DurableObject<Env> {
 		},
 		defaults: { model: this.#faux.getModel() },
 	});
-	readonly sockets = new PiSessionSockets(this.harness, this.registry, (tag) => this.ctx.getWebSockets(tag));
+	readonly sockets = new PiSessionSockets(this.harness, this.registry, this.models, (tag) => this.ctx.getWebSockets(tag));
 	readonly webSockets = new WebSockets(this.sockets.options());
 	readonly lifecycle = Lifecycle.install(this).use(this.webSockets).use(this.harness);
 
@@ -116,6 +116,22 @@ export class PiHarnessTestObject extends DurableObject<Env> {
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
+		const faux = this.#faux;
+		// The faux provider, as `fauxProvider()` builds it, with a second model to
+		// switch to, which the same script answers.
+		this.models.setProvider(
+			createProvider({
+				id: faux.provider,
+				auth: { apiKey: { name: 'Faux', resolve: async () => ({ auth: {} }) } },
+				models: [...faux.models, { ...faux.models[0], id: 'faux-slow', name: 'Faux, second' }],
+				api: {
+					stream: faux.stream,
+					streamSimple: faux.streamSimple,
+					fetchDeferred: faux.fetchDeferred,
+					cancelDeferred: faux.cancelDeferred,
+				},
+			}),
+		);
 		this.#faux.setResponses(Array.from({ length: 200 }, () => script));
 	}
 

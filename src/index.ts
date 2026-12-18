@@ -18,6 +18,24 @@ const PREAMBLE =
 const KEY_BINDING = 'ZAI_CODING_CN_API_KEY';
 
 /**
+ * The models a session can run on: the Zhipu coding plan, called directly,
+ * as AI Gateway lists no provider for Zhipu and so can neither hold the key
+ * nor carry the requests. pi-ai reads a provider's key from process.env by
+ * default; a Worker keeps it in a binding, so answer with the one the
+ * provider names.
+ */
+function createAgentModels(env: Env): MutableModels {
+	const models = createModels({
+		authContext: {
+			env: async (name) => (name === KEY_BINDING ? env.ZAI_CODING_CN_API_KEY : undefined),
+			fileExists: async () => false,
+		},
+	});
+	models.setProvider(zaiCodingCnProvider());
+	return models;
+}
+
+/**
  * Refuses a request that does not carry the `AGENT_TOKEN` secret, as a Bearer token or,
  * because browsers cannot set an `Authorization` header on a WebSocket upgrade, as a
  * `token` query parameter.
@@ -37,8 +55,8 @@ function checkAgentToken(request: Request, token: string): Response | undefined 
 export class Assistant extends DurableObject<Env> {
 	// Pi's tools and prompt sections. Create one per object.
 	readonly registry = createRegistry();
-	// The models pi may run, as the harness factory opens them.
-	#models!: MutableModels;
+	// The models a session can run on.
+	readonly models = createAgentModels(this.env);
 
 	// Tools: a durable filesystem in the object's SQLite database
 	readonly workspace = new Workspace({ storage: this.ctx.storage });
@@ -51,22 +69,10 @@ export class Assistant extends DurableObject<Env> {
 				sections: [{ key: 'preamble', render: () => PREAMBLE, tag: false }],
 				tools: createWorkspaceTools(this.workspace),
 			});
-			const models = createModels({
-				// pi-ai reads a provider's key from process.env by default. A Worker
-				// keeps it in a binding, so answer with the one the provider names.
-				authContext: {
-					env: async (name) => (name === KEY_BINDING ? this.env.ZAI_CODING_CN_API_KEY : undefined),
-					fileExists: async () => false,
-				},
-			});
-			// The user's Zhipu coding plan, called directly: AI Gateway lists no
-			// provider for Zhipu, so it cannot hold the key or carry the requests.
-			models.setProvider(zaiCodingCnProvider());
-			if (models.getModel(DEFAULT_MODEL.provider, DEFAULT_MODEL.id) === undefined) {
+			if (this.models.getModel(DEFAULT_MODEL.provider, DEFAULT_MODEL.id) === undefined) {
 				throw new Error(`${DEFAULT_MODEL_NAME} is not a model its provider lists`);
 			}
-			this.#models = models;
-			return Harness.open(storage, instrument({ models, registry: this.registry }), context);
+			return Harness.open(storage, instrument({ models: this.models, registry: this.registry }), context);
 		},
 		defaults: { model: DEFAULT_MODEL },
 		// Pi's runs, model requests, and tool calls as spans in the Agents view
@@ -74,7 +80,7 @@ export class Assistant extends DurableObject<Env> {
 	});
 
 	// App glue: the session protocol of `sockets.ts`, on each WebSocket
-	readonly sockets = new PiSessionSockets(this.harness, this.registry, (tag) => this.ctx.getWebSockets(tag));
+	readonly sockets = new PiSessionSockets(this.harness, this.registry, this.models, (tag) => this.ctx.getWebSockets(tag));
 
 	// Capability: clients follow a session and send commands over WebSockets
 	readonly webSockets = new WebSockets(this.sockets.options());
@@ -118,7 +124,7 @@ export class Assistant extends DurableObject<Env> {
 			const watch = await session.watch();
 			const named = (watch.value.docs['pi.agent'] as AgentState | undefined)?.model;
 			await watch.stop();
-			if (named !== undefined && this.#models.getModel(named.provider, named.modelId) === undefined) {
+			if (named !== undefined && this.models.getModel(named.provider, named.modelId) === undefined) {
 				await session.setModel(DEFAULT_MODEL);
 			}
 		}
