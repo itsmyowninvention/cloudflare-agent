@@ -1,0 +1,75 @@
+# Deploys the Worker to Cloudflare on every push to main, the same way `pnpm
+# deploy` does: the page is built by Vite, then wrangler uploads the Worker.
+#
+# Before the build, the types are checked and the tests run. Vite only
+# transpiles, so a type error or a failing test is otherwise first seen in
+# production.
+#
+# CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID authenticate wrangler. Set them
+# under Settings > Secrets and variables > Actions. The token needs the Editor
+# role for this Worker.
+# https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/
+#
+# The Worker's own secrets (AGENT_TOKEN, ZAI_CODING_CN_API_KEY) are not read
+# from here: they live in Cloudflare, set once with `npx wrangler secret put`.
+#
+# The third-party actions are pinned to the commit of the release named next
+# to each. Update the two together.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  # To deploy main by hand, as after a failed run. On any other branch the
+  # workflow does nothing: only what the reviews on main let in is deployed.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never deploy twice at once. A push that arrives during a deploy waits for its
+# turn instead of cancelling it.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Cloudflare
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 30
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+        env:
+          # Git hooks have nothing to do on a runner.
+          HUSKY: '0'
+
+      - name: Check
+        run: pnpm typecheck && pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      # The action finds the wrangler this project depends on and runs
+      # `pnpm exec wrangler deploy` with the credentials above.
+      - name: Deploy
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          packageManager: pnpm

@@ -1,0 +1,148 @@
+# Reviews each pull request to main with OpenCodeReview (OCR), an AI code
+# reviewer that reads the diff and posts what it finds as inline comments.
+#
+# "OCR code review" is a required status check on main (Settings > Branches),
+# so a PR cannot be merged while this workflow fails.
+#
+# OCR_LLM_TOKEN is the key of the Zhipu coding plan the reviewer's model runs
+# on. Set it under Settings > Secrets and variables > Actions. A pull request
+# from a branch of this repository runs its own copy of this workflow with it,
+# so whoever can push such a branch is trusted with it. A pull request from a
+# fork cannot read it: its review fails, and it cannot be merged.
+#
+# The third-party actions are pinned to the commit of the release named next
+# to each. Update the two together.
+name: OCR code review
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  # The review, its inline comments, and the summary on the PR's conversation
+  # are all written with this. The issues permission is for issues.
+  pull-requests: write
+
+# A push to the PR branch supersedes the review it interrupts.
+concurrency:
+  group: ocr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # Findings of this severity or lower are advisory: OCR lists them in the PR
+  # summary instead of as inline comments, and they do not block the merge.
+  # One of critical, high, medium, low. Empty makes every finding block.
+  OCR_ADVISORY_SEVERITY: low
+
+jobs:
+  review:
+    name: OCR code review
+    runs-on: ubuntu-latest
+    # A draft is work in progress; the review starts once the PR is marked ready.
+    if: ${{ !github.event.pull_request.draft }}
+    timeout-minutes: 60
+    steps:
+      # The model's requests come out of the same plan as day-to-day
+      # development, which the provider rates: a file gets one review round
+      # instead of two, and files are reviewed one at a time. One request may
+      # take 900 seconds; the default of 300 cut a review of two files short.
+      - name: Review the diff
+        id: ocr
+        uses: alibaba/open-code-review@814bc27283301154d6cc056709fe1df8de157870 # v1.14.15
+        with:
+          llm_url: https://open.bigmodel.cn/api/coding/paas/v4
+          llm_auth_token: ${{ secrets.OCR_LLM_TOKEN }}
+          llm_model: glm-5.4
+          llm_use_anthropic: 'false'
+          llm_protocol: openai
+          language: Chinese
+          effort: low
+          review_concurrency: 1
+          review_task_timeout: 30
+          llm_timeout: 900
+          route_severity_below: ${{ env.OCR_ADVISORY_SEVERITY }}
+
+      # The action fails only when OCR itself errors. A review that completed
+      # and found problems exits 0, so the findings are turned into a failure
+      # here. So is a review that is not whole: a file it did not review must
+      # not pass as if it were fine.
+      - name: Block the merge on findings
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |-
+            const fs = require('fs');
+            const path = require('path');
+
+            // Higher is more severe. A finding with any other severity always blocks.
+            const SEVERITIES = ['critical', 'high', 'medium', 'low'];
+            const rank = (severity) => {
+              const index = SEVERITIES.indexOf(String(severity).toLowerCase());
+              return index === -1 ? 0 : SEVERITIES.length - index;
+            };
+            const advisory = rank(process.env.OCR_ADVISORY_SEVERITY);
+            const blocks = (finding) => {
+              const severity = rank(finding.severity);
+              return severity === 0 || severity > advisory;
+            };
+            const title = (finding) => {
+              const lines = finding.start_line
+                ? `:${finding.start_line}${finding.end_line > finding.start_line ? `-${finding.end_line}` : ''}`
+                : '';
+              return `**${finding.path}${lines}** · ${[finding.severity || 'unknown severity', finding.category]
+                .filter(Boolean)
+                .join(' · ')}`;
+            };
+
+            // The action leaves its raw report in the runner's temp directory.
+            // Its outputs carry counts only, and not whether the review covered
+            // every file.
+            let report = null;
+            const temp = process.env.RUNNER_TEMP || '';
+            if (fs.existsSync(temp)) {
+              const reports = fs.readdirSync(temp)
+                .filter((name) => name.startsWith('ocr-review.'))
+                .map((name) => path.join(temp, name, 'ocr-result.json'))
+                .filter((file) => fs.existsSync(file))
+                .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+              try {
+                report = reports.length > 0 ? JSON.parse(fs.readFileSync(reports[0], 'utf8')) : null;
+              } catch {
+                report = null;
+              }
+            }
+            // A review that found nothing to review writes its state and no
+            // manifest. Anything else that is not a whole report blocks.
+            if (!report || typeof report !== 'object' || !(report.manifest || report.status === 'skipped')) {
+              core.setFailed('Merge blocked: the OCR report is missing, unreadable, or not one OCR finished writing.');
+              return;
+            }
+
+            const findings = Array.isArray(report.comments) ? report.comments : [];
+            const blocking = findings.filter(blocks);
+            const manifest = report.manifest || {};
+            const state = manifest.terminal_state || report.status || '';
+            const missed = ((manifest.coverage && manifest.coverage.failed) || [])
+              .map((file) => file && file.path)
+              .filter(Boolean);
+
+            // Only a review that ended as "complete" is taken for a whole one.
+            // "skipped" selected no file to review, so there is none it could
+            // have left out. Any other state, one OCR has not been seen in
+            // included, and any file left unreviewed, block the merge.
+            const reasons = [];
+            if ((state !== 'complete' && state !== 'skipped') || missed.length > 0) {
+              reasons.push(
+                `the review ended as "${state || 'unknown'}"${missed.length ? ` with ${missed.join(', ')} not reviewed` : ' instead of complete'}`,
+              );
+            }
+            if (blocking.length > 0) reasons.push(`${blocking.length} finding(s) need fixing before merge`);
+
+            const summary = core.summary
+              .addHeading('OCR gate')
+              .addRaw(reasons.length > 0 ? `❌ Merge blocked: ${reasons.join('; ')}.` : '✅ No blocking findings.');
+            if (blocking.length > 0) summary.addList(blocking.map(title));
+            await summary.write();
+
+            if (reasons.length > 0) core.setFailed(`Merge blocked: ${reasons.join('; ')}.`);
