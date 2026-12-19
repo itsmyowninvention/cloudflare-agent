@@ -21,14 +21,17 @@ import {
 	XIcon,
 } from '@phosphor-icons/react';
 import { code } from '@streamdown/code';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, Ref, RefObject } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Streamdown } from 'streamdown';
 import { clearToken, initialToken, socketQuery, storeToken, verifyToken } from './access';
+import { randomId } from './id';
 import type { ModelInfo, ToolInfo, TranscriptMessage, TranscriptPart } from './protocol';
 import { loadSessions, renameSession, saveSessions, touchSession, type SessionInfo } from './sessions';
-import { usePiSession } from './use-pi-session';
+import { readStorage, writeStorage } from './storage';
+import { initialTheme, setTheme } from './theme';
+import { usePiSession, type ConnectionStatus } from './use-pi-session';
 import './styles.css';
 
 const SESSION_KEY = 'pi-session';
@@ -58,11 +61,37 @@ const SUGGESTIONS = [
 
 /** The session this tab shows: the last one it had, or a new one. */
 function currentSession(): string {
-	const existing = localStorage.getItem(SESSION_KEY);
+	const existing = readStorage(SESSION_KEY);
 	if (existing) return existing;
-	const created = crypto.randomUUID();
-	localStorage.setItem(SESSION_KEY, created);
+	const created = randomId();
+	writeStorage(SESSION_KEY, created);
 	return created;
+}
+
+/** Call `onDismiss` on a press outside `ref`, or on Escape, while `active`. */
+function useDismiss(ref: RefObject<HTMLElement | null>, onDismiss: () => void, active: boolean) {
+	useEffect(() => {
+		if (!active) return;
+		const onPointerDown = (event: PointerEvent) => {
+			if (!ref.current?.contains(event.target as Node)) onDismiss();
+		};
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key === 'Escape') onDismiss();
+		};
+		document.addEventListener('pointerdown', onPointerDown);
+		document.addEventListener('keydown', onKeyDown);
+		return () => {
+			document.removeEventListener('pointerdown', onPointerDown);
+			document.removeEventListener('keydown', onKeyDown);
+		};
+		// A caller whose `onDismiss` changes with each render re-registers these
+		// listeners each time: pass it a stable one.
+	}, [ref, onDismiss, active]);
+}
+
+/** Whether two lists name the same things, in the same order. */
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+	return a.length === b.length && a.every((item, index) => item === b[index]);
 }
 
 /** How long ago `time` was, for the session menu. */
@@ -80,13 +109,12 @@ function textOf(message: TranscriptMessage): string {
 }
 
 function ModeToggle() {
-	const [mode, setMode] = useState(() => localStorage.getItem('theme') ?? 'light');
+	// The page opened on this mode already, as `index.html` applied it. It is
+	// kept here too, for a browser that was only following its OS, and shown
+	// and kept again on each switch.
+	const [mode, setMode] = useState(initialTheme);
 
-	useEffect(() => {
-		document.documentElement.setAttribute('data-mode', mode);
-		document.documentElement.style.colorScheme = mode;
-		localStorage.setItem('theme', mode);
-	}, [mode]);
+	useEffect(() => setTheme(mode), [mode]);
 
 	return (
 		<Button
@@ -209,11 +237,15 @@ function UserMessage({ message }: { message: EntryMessage }) {
 function AssistantMessage({
 	message,
 	streaming = false,
-	runningTools,
+	runningCallIds,
 }: {
 	message: EntryMessage;
 	streaming?: boolean;
-	runningTools: readonly string[];
+	/**
+	 * The ids of the tool calls running now. A call is matched by its id, not
+	 * by its tool's name, as one tool may be called more than once over.
+	 */
+	runningCallIds: readonly string[];
 }) {
 	return (
 		<div className="flex items-start gap-3">
@@ -225,7 +257,7 @@ function AssistantMessage({
 					<AssistantPart
 						key={`${message.id}-${index}`}
 						part={part}
-						running={streaming && part.type === 'tool-call' && runningTools.includes(part.name)}
+						running={streaming && part.type === 'tool-call' && runningCallIds.includes(part.id)}
 					/>
 				))}
 				{streaming ? <span className="streaming-cursor" /> : null}
@@ -267,41 +299,54 @@ function SummaryNotice({ message }: { message: EntryMessage }) {
 	);
 }
 
-function Message({
-	message,
-	streaming = false,
-	runningTools,
-	loading = false,
-	onFillGap,
-}: {
-	message: TranscriptMessage;
-	streaming?: boolean;
-	runningTools: readonly string[];
-	loading?: boolean;
-	onFillGap?: (gap: Extract<TranscriptMessage, { role: 'gap' }>) => void;
-}) {
-	switch (message.role) {
-		case 'user':
-			return <UserMessage message={message} />;
-		case 'assistant':
-			return <AssistantMessage message={message} streaming={streaming} runningTools={runningTools} />;
-		case 'tool':
-			return <ToolMessage message={message} />;
-		case 'notice':
-			return message.parts.length === 0 ? null : <p className="text-center text-xs text-kumo-inactive">{textOf(message)}</p>;
-		case 'summary':
-			return <SummaryNotice message={message} />;
-		case 'gap':
-			// Entries this tab missed while it was away.
-			return (
-				<div className="flex justify-center">
-					<Button variant="ghost" size="sm" loading={loading} onClick={() => onFillGap?.(message)}>
-						Load missing messages
-					</Button>
-				</div>
-			);
-	}
-}
+/**
+ * One row of the transcript. Memoized: a streamed token renders the page
+ * again, and a row whose message did not change need not render again.
+ */
+const Message = memo(
+	function Message({
+		message,
+		streaming = false,
+		runningCallIds,
+		loading = false,
+		onFillGap,
+	}: {
+		message: TranscriptMessage;
+		streaming?: boolean;
+		runningCallIds: readonly string[];
+		loading?: boolean;
+		onFillGap?: (gap: Extract<TranscriptMessage, { role: 'gap' }>) => void;
+	}) {
+		switch (message.role) {
+			case 'user':
+				return <UserMessage message={message} />;
+			case 'assistant':
+				return <AssistantMessage message={message} streaming={streaming} runningCallIds={runningCallIds} />;
+			case 'tool':
+				return <ToolMessage message={message} />;
+			case 'notice':
+				return message.parts.length === 0 ? null : <p className="text-center text-xs text-kumo-inactive">{textOf(message)}</p>;
+			case 'summary':
+				return <SummaryNotice message={message} />;
+			case 'gap':
+				// Entries this tab missed while it was away.
+				return (
+					<div className="flex justify-center">
+						<Button variant="ghost" size="sm" loading={loading} onClick={() => onFillGap?.(message)}>
+							Load missing messages
+						</Button>
+					</div>
+				);
+		}
+	},
+	(previous, next) =>
+		previous.message === next.message &&
+		previous.streaming === next.streaming &&
+		previous.loading === next.loading &&
+		previous.onFillGap === next.onFillGap &&
+		// The calls running come as a new list with each view: what is in it is compared instead.
+		sameList(previous.runningCallIds, next.runningCallIds),
+);
 
 function Sidebar({ tools, activeTools, onClose }: { tools: readonly ToolInfo[]; activeTools: readonly string[]; onClose: () => void }) {
 	return (
@@ -380,23 +425,10 @@ function ModelMenu({
 }) {
 	const [open, setOpen] = useState(false);
 	const ref = useRef<HTMLDivElement>(null);
+	const close = useCallback(() => setOpen(false), []);
 
 	// A press outside, or Escape, closes the menu.
-	useEffect(() => {
-		if (!open) return;
-		const onPointerDown = (event: PointerEvent) => {
-			if (!ref.current?.contains(event.target as Node)) setOpen(false);
-		};
-		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === 'Escape') setOpen(false);
-		};
-		document.addEventListener('pointerdown', onPointerDown);
-		document.addEventListener('keydown', onKeyDown);
-		return () => {
-			document.removeEventListener('pointerdown', onPointerDown);
-			document.removeEventListener('keydown', onKeyDown);
-		};
-	}, [open]);
+	useDismiss(ref, close, open);
 
 	return (
 		<div ref={ref} className="relative">
@@ -454,22 +486,10 @@ function SessionMenu({
 	onSignOut: () => void;
 }) {
 	const ref = useRef<HTMLDivElement>(null);
+	// A press outside, or Escape, closes the menu, as opening the session it shows does.
+	const dismiss = useCallback(() => onOpen(session), [onOpen, session]);
 
-	// A press outside, or Escape, closes the menu.
-	useEffect(() => {
-		const onPointerDown = (event: PointerEvent) => {
-			if (!ref.current?.contains(event.target as Node)) onOpen(session);
-		};
-		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === 'Escape') onOpen(session);
-		};
-		document.addEventListener('pointerdown', onPointerDown);
-		document.addEventListener('keydown', onKeyDown);
-		return () => {
-			document.removeEventListener('pointerdown', onPointerDown);
-			document.removeEventListener('keydown', onKeyDown);
-		};
-	}, [onOpen, session]);
+	useDismiss(ref, dismiss, true);
 
 	return (
 		<div ref={ref} className="relative">
@@ -517,6 +537,128 @@ function SessionMenu({
 	);
 }
 
+/** The connection badge: what the socket is doing, and how it reads. */
+function connectionStatus(status: ConnectionStatus): { label: string; variant: 'success' | 'secondary' } {
+	if (status === 'open') return { label: 'Live', variant: 'success' };
+	if (status === 'connecting') return { label: 'Connecting', variant: 'secondary' };
+	return { label: 'Reconnecting', variant: 'secondary' };
+}
+
+/** What to say while a run is going: a retry, tools waiting, tools running, or the model thinking. */
+function runningStatus(retry: { readonly error: string } | null, runningTools: readonly string[], parkedTools: readonly string[]): string {
+	if (retry) return `Retrying: ${retry.error}`;
+	if (parkedTools.length > 0 && parkedTools.length === runningTools.length) return `${parkedTools.join(', ')} waiting`;
+	if (runningTools.length > 0) return `Running ${runningTools.join(', ')}`;
+	return 'Waiting for the model';
+}
+
+/** What the page asks of the composer from outside. */
+type ComposerHandle = {
+	/** Replace the draft, as a suggestion does. */
+	setPrompt: (text: string) => void;
+};
+
+type ComposerProps = {
+	ref?: Ref<ComposerHandle>;
+	connected: boolean;
+	/** A run is going: Enter queues a follow-up, and Steer and Stop take the place of Send. */
+	running: boolean;
+	onSubmit: (text: string, whenBusy: 'followUp' | 'steer') => void;
+	onAbort: () => void;
+};
+
+/**
+ * Where the user writes. The draft is kept here, so that typing renders the
+ * composer and not the transcript above it.
+ */
+const Composer = memo(function Composer({ ref, connected, running, onSubmit, onAbort }: ComposerProps) {
+	const [prompt, setPrompt] = useState('');
+	useImperativeHandle(ref, () => ({ setPrompt }), []);
+
+	/** Send the draft, or nothing when it is blank. */
+	const submit = (whenBusy: 'followUp' | 'steer' = 'followUp') => {
+		const text = prompt.trim();
+		if (!text) return;
+		setPrompt('');
+		onSubmit(text, whenBusy);
+	};
+
+	/** Whether Enter in the composer sends: not with Shift, and not while an IME is composing. */
+	const isSend = (event: ReactKeyboardEvent<HTMLElement>): boolean => {
+		// The Enter that confirms an IME's candidate is part of typing, not a
+		// send. Safari ends the composition before that keydown, so the flag is
+		// already false there, and gives the key the code 229 instead.
+		const composing = event.nativeEvent.isComposing || event.keyCode === 229;
+		return event.key === 'Enter' && !event.shiftKey && !composing;
+	};
+
+	return (
+		<div className="shrink-0 border-t border-kumo-line bg-kumo-base">
+			<form
+				onSubmit={(event) => {
+					event.preventDefault();
+					submit();
+				}}
+				className="mx-auto max-w-3xl px-5 pt-4"
+			>
+				<div className="flex items-end gap-3 rounded-xl border border-kumo-line bg-kumo-base p-3 shadow-sm transition-shadow focus-within:border-transparent focus-within:ring-2 focus-within:ring-kumo-ring">
+					<InputArea
+						value={prompt}
+						onValueChange={setPrompt}
+						onKeyDown={(event) => {
+							if (!isSend(event)) return;
+							event.preventDefault();
+							submit();
+						}}
+						placeholder={running ? 'Queue a follow-up, or steer the running turn' : 'Ask Pi to use a tool'}
+						aria-label="Message Pi"
+						disabled={!connected}
+						rows={2}
+						className="flex-1 !bg-transparent !shadow-none !ring-0 !outline-none focus:!ring-0"
+					/>
+					{running ? (
+						<div className="mb-0.5 flex gap-1.5">
+							<Button
+								type="button"
+								variant="secondary"
+								size="sm"
+								aria-label="Steer"
+								disabled={prompt.trim() === ''}
+								onClick={() => submit('steer')}
+							>
+								Steer
+							</Button>
+							<Button
+								type="button"
+								variant="secondary"
+								shape="square"
+								aria-label="Stop"
+								onClick={onAbort}
+								icon={<StopIcon size={18} weight="fill" />}
+							/>
+						</div>
+					) : (
+						<Button
+							type="submit"
+							variant="primary"
+							shape="square"
+							aria-label="Send message"
+							disabled={!connected || prompt.trim() === ''}
+							icon={<PaperPlaneRightIcon size={18} />}
+							className="mb-0.5"
+						/>
+					)}
+				</div>
+			</form>
+			<div className="flex items-center justify-center gap-2 px-5 py-3">
+				<span className="hidden text-[10px] text-kumo-inactive sm:inline">Enter to send · Shift+Enter for a new line</span>
+				<span className="hidden text-kumo-line sm:inline">·</span>
+				<PoweredByCloudflare href="https://developers.cloudflare.com/agents/" />
+			</div>
+		</div>
+	);
+});
+
 function Chat({
 	token,
 	defaultModel,
@@ -530,7 +672,7 @@ function Chat({
 	const [session, setSession] = useState(currentSession);
 	const [sessions, setSessions] = useState(loadSessions);
 	const [menuOpen, setMenuOpen] = useState(false);
-	const [prompt, setPrompt] = useState('');
+	const composer = useRef<ComposerHandle>(null);
 	const [toolsOpen, setToolsOpen] = useState(() => window.matchMedia('(min-width: 1100px)').matches);
 	const endRef = useRef<HTMLDivElement>(null);
 	const scrollRef = useRef<HTMLElement>(null);
@@ -554,6 +696,7 @@ function Chat({
 		retry,
 		model,
 		error,
+		commandError,
 		submit: submitPrompt,
 		abort,
 		setModel,
@@ -564,6 +707,8 @@ function Chat({
 	const currentModel = model ? `${model.provider}/${model.modelId}` : defaultModel;
 	const runningTools = running_.map((tool) => tool.name);
 	const parkedTools = running_.filter((tool) => tool.parked).map((tool) => tool.name);
+	// The calls running now, by id: the transcript's tool calls are matched by it.
+	const runningCallIds = running_.map((tool) => tool.callId);
 	const newestId = messages.at(-1)?.id;
 	const oldestId = messages[0]?.id;
 
@@ -618,27 +763,32 @@ function Chat({
 	};
 
 	const connected = status === 'open';
+	const connection = connectionStatus(status);
 
-	/** While a run is going, Enter queues a follow-up and Steer joins the run. */
-	const submit = (whenBusy: 'followUp' | 'steer' = 'followUp') => {
-		const text = prompt.trim();
-		if (!text || !connected) return;
-		setPrompt('');
-		// Sending a message always brings the conversation back to the bottom.
-		following.current = true;
-		submitPrompt(text, whenBusy);
-	};
+	/** Send `text`: idle, it starts a run; during one, it queues a follow-up or steers. */
+	const send = useCallback(
+		(text: string, whenBusy: 'followUp' | 'steer') => {
+			if (!connected) return;
+			// Sending a message always brings the conversation back to the bottom.
+			following.current = true;
+			submitPrompt(text, whenBusy);
+		},
+		[connected, submitPrompt],
+	);
 
 	/** Show another session, or the same one: which only closes the menu. */
-	const openSession = (id: string) => {
-		setMenuOpen(false);
-		if (id === session) return;
-		localStorage.setItem(SESSION_KEY, id);
-		following.current = true;
-		setSession(id);
-	};
+	const openSession = useCallback(
+		(id: string) => {
+			setMenuOpen(false);
+			if (id === session) return;
+			writeStorage(SESSION_KEY, id);
+			following.current = true;
+			setSession(id);
+		},
+		[session],
+	);
 
-	const newSession = () => openSession(crypto.randomUUID());
+	const newSession = useCallback(() => openSession(randomId()), [openSession]);
 
 	/** Switch this session's model, and close the menu it was picked from. */
 	const pickModel = (item: ModelInfo) => {
@@ -694,9 +844,7 @@ function Chat({
 							<div className="hidden sm:block">
 								<ModelMenu models={models} currentModel={currentModel} onPick={pickModel} />
 							</div>
-							<Badge variant={connected ? 'success' : 'secondary'}>
-								{connected ? 'Live' : status === 'connecting' ? 'Connecting' : 'Reconnecting'}
-							</Badge>
+							<Badge variant={connection.variant}>{connection.label}</Badge>
 							<Button
 								variant="ghost"
 								shape="square"
@@ -728,7 +876,7 @@ function Chat({
 											size="sm"
 											icon={suggestion.icon}
 											disabled={!connected}
-											onClick={() => setPrompt(suggestion.value)}
+											onClick={() => composer.current?.setPrompt(suggestion.value)}
 										>
 											{suggestion.label}
 										</Button>
@@ -746,10 +894,10 @@ function Chat({
 						) : null}
 
 						{messages.map((message) => (
-							<Message key={message.id} message={message} runningTools={runningTools} loading={loading} onFillGap={fillGap} />
+							<Message key={message.id} message={message} runningCallIds={runningCallIds} loading={loading} onFillGap={fillGap} />
 						))}
 
-						{live ? <Message message={live} streaming runningTools={runningTools} /> : null}
+						{live ? <Message message={live} streaming runningCallIds={runningCallIds} /> : null}
 
 						{running && !live ? (
 							<div className="flex items-start gap-3">
@@ -759,13 +907,7 @@ function Chat({
 								<Surface className="rounded-xl px-4 py-3 ring ring-kumo-line">
 									<div className="flex items-center gap-2 text-sm text-kumo-subtle">
 										<GearIcon size={15} className="animate-spin" />
-										{retry
-											? `Retrying: ${retry.error}`
-											: parkedTools.length > 0 && parkedTools.length === runningTools.length
-												? `${parkedTools.join(', ')} waiting`
-												: runningTools.length > 0
-													? `Running ${runningTools.join(', ')}`
-													: 'Waiting for the model'}
+										{runningStatus(retry, runningTools, parkedTools)}
 									</div>
 								</Surface>
 							</div>
@@ -787,74 +929,17 @@ function Chat({
 							</div>
 						) : null}
 
+						{commandError ? (
+							<div role="alert" className="rounded-xl bg-kumo-danger/10 px-4 py-3 text-sm text-kumo-danger">
+								{commandError}
+							</div>
+						) : null}
+
 						<div ref={endRef} />
 					</div>
 				</main>
 
-				<div className="shrink-0 border-t border-kumo-line bg-kumo-base">
-					<form
-						onSubmit={(event) => {
-							event.preventDefault();
-							submit();
-						}}
-						className="mx-auto max-w-3xl px-5 pt-4"
-					>
-						<div className="flex items-end gap-3 rounded-xl border border-kumo-line bg-kumo-base p-3 shadow-sm transition-shadow focus-within:border-transparent focus-within:ring-2 focus-within:ring-kumo-ring">
-							<InputArea
-								value={prompt}
-								onValueChange={setPrompt}
-								onKeyDown={(event) => {
-									if (event.key === 'Enter' && !event.shiftKey) {
-										event.preventDefault();
-										submit();
-									}
-								}}
-								placeholder={running ? 'Queue a follow-up, or steer the running turn' : 'Ask Pi to use a tool'}
-								aria-label="Message Pi"
-								disabled={!connected}
-								rows={2}
-								className="flex-1 !bg-transparent !shadow-none !ring-0 !outline-none focus:!ring-0"
-							/>
-							{running ? (
-								<div className="mb-0.5 flex gap-1.5">
-									<Button
-										type="button"
-										variant="secondary"
-										size="sm"
-										aria-label="Steer"
-										disabled={prompt.trim() === ''}
-										onClick={() => submit('steer')}
-									>
-										Steer
-									</Button>
-									<Button
-										type="button"
-										variant="secondary"
-										shape="square"
-										aria-label="Stop"
-										onClick={abort}
-										icon={<StopIcon size={18} weight="fill" />}
-									/>
-								</div>
-							) : (
-								<Button
-									type="submit"
-									variant="primary"
-									shape="square"
-									aria-label="Send message"
-									disabled={!connected || prompt.trim() === ''}
-									icon={<PaperPlaneRightIcon size={18} />}
-									className="mb-0.5"
-								/>
-							)}
-						</div>
-					</form>
-					<div className="flex items-center justify-center gap-2 px-5 py-3">
-						<span className="hidden text-[10px] text-kumo-inactive sm:inline">Enter to send · Shift+Enter for a new line</span>
-						<span className="hidden text-kumo-line sm:inline">·</span>
-						<PoweredByCloudflare href="https://developers.cloudflare.com/agents/" />
-					</div>
-				</div>
+				<Composer ref={composer} connected={connected} running={running} onSubmit={send} onAbort={abort} />
 			</section>
 
 			{toolsOpen ? <Sidebar tools={catalog} activeTools={runningTools} onClose={() => setToolsOpen(false)} /> : null}
@@ -922,21 +1007,28 @@ function App() {
 	// show as a socket that never connects.
 	useEffect(() => {
 		if (access.state !== 'checking') return;
+		const { token } = access;
 		let current = true;
-		verifyToken(access.token)
-			.then((model) => {
+		const check = async () => {
+			try {
+				const model = await verifyToken(token);
 				if (!current) return;
 				if (model !== null) {
-					storeToken(access.token);
-					setAccess({ state: 'ok', token: access.token, model });
+					storeToken(token);
+					setAccess({ state: 'ok', token, model });
 				} else {
 					clearToken();
 					setAccess({ state: 'form', error: 'The server refused this access token.' });
 				}
-			})
-			.catch(() => {
-				if (current) setAccess({ state: 'form', error: 'Could not reach the server. Try again.' });
-			});
+			} catch (error) {
+				// The stored token is kept: the next load checks it again, and
+				// lets the user in once the server answers. Only a refused one
+				// is cleared.
+				if (!current) return;
+				setAccess({ state: 'form', error: error instanceof Error ? error.message : 'Could not reach the server. Try again.' });
+			}
+		};
+		void check();
 		return () => {
 			current = false;
 		};

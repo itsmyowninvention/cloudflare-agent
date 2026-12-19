@@ -17,7 +17,11 @@ body {
 	min-height: 100vh;
 }
 
-/* Streamdown theme bridge — maps shadcn-style tokens to Kumo semantics */
+/*
+ * Streamdown theme bridge — maps shadcn-style tokens to Kumo semantics.
+ * `light-dark()` follows the page's `color-scheme`, which `index.html` and
+ * `theme.ts` set on the document from the mode, `light` or `dark`.
+ */
 .sd-theme {
 	--color-primary: light-dark(#e07315, #f6821f);
 	--color-primary-foreground: light-dark(#ffffff, #ffffff);
@@ -26,8 +30,7 @@ body {
 	--color-muted: light-dark(#f0f2f5, #1c1f28);
 	--color-muted-foreground: light-dark(#6b7280, #9aa0ab);
 	--color-border: light-dark(#e2e5eb, #2c3040);
-	overflow-wrap: break-word;
-	word-break: break-word;
+	overflow-wrap: anywhere;
 }
 .sd-theme .rounded-xl:has(pre) {
 	border: none;
@@ -47,8 +50,7 @@ body {
 	border-radius: 0.375rem;
 	padding: 0.75rem;
 	white-space: pre-wrap;
-	word-break: break-word;
-	overflow-wrap: break-word;
+	overflow-wrap: anywhere;
 	border: none;
 	margin: 0;
 }
@@ -71,6 +73,7 @@ body {
 	margin-top: 0;
 }
 
+/* Dim, then bright, half a cycle each: a cursor that blinks. */
 @keyframes pulse {
 	from {
 		opacity: 0.25;
@@ -87,5 +90,13 @@ body {
 	margin-left: 0.15rem;
 	vertical-align: text-bottom;
 	background: var(--color-kumo-accent);
-	animation: pulse 0.8s step-start infinite;
+	/* `steps(2, jump-none)` holds each keyframe's value for half the cycle;
+	 * `step-start` would jump to the end value at once and stay there. */
+	animation: pulse 0.8s steps(2, jump-none) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.streaming-cursor {
+		animation: none;
+	}
 }
