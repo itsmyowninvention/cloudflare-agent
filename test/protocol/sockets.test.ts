@@ -1,9 +1,13 @@
+import type { ConversationView, ConversationWatch, WatchCall, WatchEnd } from '@earendil-works/pi-durable';
 import { env } from 'cloudflare:workers';
 import { evictDurableObject } from 'cloudflare:test';
+import type { PiHarness } from 'agents/harness/pi';
+import type { Connection } from 'agents/lifecycle';
 import { routeAgentRequest } from 'agents';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PiSessionMirror } from '../../src/mirror';
-import type { PiServerMessage } from '../../src/protocol';
+import type { PiClientMessage, PiServerMessage } from '../../src/protocol';
+import { PiSessionSockets } from '../../src/sockets';
 import type { PiMessage } from '../../src/transcript';
 
 async function connect(name: string, query = ''): Promise<WebSocket> {
@@ -327,5 +331,257 @@ describe('the session WebSocket protocol', () => {
 		const result = await stub.prompt('after the switch');
 		expect(result.text).toBe('echo: after the switch');
 		socket.close();
+	});
+
+	it('refuses a connection whose session is not a session id, and says why', async () => {
+		const socket = await connect(crypto.randomUUID(), '?session=not-an-id');
+		const frames: PiServerMessage[] = [];
+		socket.addEventListener('message', (event) => {
+			if (typeof event.data === 'string') frames.push(JSON.parse(event.data) as PiServerMessage);
+		});
+
+		// (The WebSockets capability sends its own identity frame first.)
+		expect(await closed(socket)).toBe(1008);
+		expect(frames.filter((frame) => frame.type === 'error')).toEqual([{ type: 'error', message: 'Invalid pi session "not-an-id"' }]);
+	});
+
+	it('answers a frame that is no command with an error, and serves on', async () => {
+		const name = crypto.randomUUID();
+		const socket = await connect(name);
+		const client = follow(socket);
+		await client.until(() => client.views() > 0);
+
+		for (const raw of ['null', '[]', '"hello"', '42', '{"kind":"submit"}', '{']) socket.send(raw);
+		const errors = () => client.frames.filter((frame): frame is Extract<PiServerMessage, { type: 'error' }> => frame.type === 'error');
+		await client.until(() => errors().length === 6);
+		expect(errors().map((frame) => frame.message)).toEqual([...Array<string>(5).fill('Malformed message'), 'Malformed JSON']);
+
+		// None of it reached the session, which takes a command as before.
+		expect(client.view().messages).toEqual([]);
+		socket.send(JSON.stringify({ type: 'submit', id: 'c1', input: 'echo after the noise' }));
+		await client.until(() => client.frames.some((frame) => frame.type === 'result' && frame.id === 'c1'));
+		await client.until(() => !client.view().running);
+		expect(textOf(client.view().messages.at(-1)!)).toBe('echo: echo after the noise');
+		socket.close();
+	});
+
+	it('answers a command of the wrong shape with its error, and changes nothing', async () => {
+		const name = crypto.randomUUID();
+		const socket = await connect(name);
+		const client = follow(socket);
+		await client.until(() => client.views() > 0);
+
+		const commands: ReadonlyArray<readonly [Record<string, unknown>, string]> = [
+			[{ type: 'model', id: 'a' }, 'Invalid model'],
+			[{ type: 'model', id: 'b', model: { provider: 'faux' } }, 'Invalid model'],
+			[{ type: 'submit', id: 'c', input: null }, 'Invalid input'],
+			[{ type: 'submit', id: 'd', input: 'echo', whenBusy: 'later' }, 'Invalid whenBusy'],
+			[{ type: 'submit', id: 'e', input: 'echo', operationId: '' }, 'Invalid operationId'],
+			[{ type: 'reset', id: 'f', handoff: 5 }, 'Invalid handoff'],
+		];
+		for (const [command] of commands) socket.send(JSON.stringify(command));
+		const errors = () => client.frames.filter((frame): frame is Extract<PiServerMessage, { type: 'error' }> => frame.type === 'error');
+		await client.until(() => errors().length === commands.length);
+		expect(errors().map((frame) => [frame.id, frame.message])).toEqual(commands.map(([command, message]) => [command.id, message]));
+		// Nothing ran, and the session is as it was.
+		expect(client.view().messages).toEqual([]);
+		expect(JSON.parse(await env.PI_HARNESS_TEST.getByName(name).snapshotView())).toMatchObject({ messages: [], running: false });
+		socket.close();
+	});
+
+	it('ends with the newest watch when watches for one socket overlap', async () => {
+		const name = crypto.randomUUID();
+		const stub = env.PI_HARNESS_TEST.getByName(name);
+		await stub.appendNotes('note', 30);
+		const socket = await connect(name);
+		const client = follow(socket);
+		await client.until(() => client.views() > 0);
+
+		// Asked for twice more, back to back, as `reattach()` and a client's own
+		// `watch` can be. Each is answered, and the socket ends on the last.
+		socket.send(JSON.stringify({ type: 'watch', id: 'w1' }));
+		socket.send(JSON.stringify({ type: 'watch', id: 'w2', from: 10 }));
+		const answered = (id: string) => client.frames.some((frame) => frame.type === 'result' && frame.id === id);
+		await client.until(() => answered('w1') && answered('w2'));
+		await client.until(() => client.views() === 3);
+
+		// What changes the session after that reaches the client whole.
+		await stub.appendNotes('late', 5, 1);
+		await client.until(() => client.view().messages.some((message) => textOf(message) === 'late 5'));
+		expect(client.view()).toEqual(JSON.parse(await stub.snapshotView()));
+		socket.close();
+	});
+});
+
+/** Let what is queued in microtasks run. */
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+/**
+ * A harness whose watches open when the test says so, which puts the
+ * sockets' calls in the order the test wants.
+ */
+function scriptedHarness() {
+	const opening: Array<(watch: ConversationWatch) => void> = [];
+	const harness = {
+		session: () => ({
+			watch: () =>
+				new Promise<ConversationWatch>((resolve) => {
+					opening.push(resolve);
+				}),
+		}),
+	} as unknown as PiHarness;
+	return { harness, opening };
+}
+
+/** A watch of the scripted harness, and what the test can make of it. */
+function scriptedWatch() {
+	let listener: ((call: WatchCall<ConversationView>) => Promise<void>) | undefined;
+	let end: (end: WatchEnd) => void = () => {};
+	let stopped: () => void = () => {};
+	const watch = {
+		value: { entries: [], docs: {} } as unknown as ConversationView,
+		start: (next: NonNullable<typeof listener>) => void (listener = next),
+		stop: async () => {
+			stopped();
+			end({ kind: 'stopped' });
+			return { kind: 'stopped' } as WatchEnd;
+		},
+		closed: new Promise<WatchEnd>((resolve) => (end = resolve)),
+	};
+	return {
+		watch: watch as unknown as ConversationWatch,
+		stopped: new Promise<void>((resolve) => (stopped = resolve)),
+		/** Deliver a change, as pi does. */
+		change: () => listener?.({ kind: 'value', value: watch.value, ops: [], retired: false }),
+		/** End on its own, as pi closing does. */
+		end: () => end({ kind: 'ended' }),
+	};
+}
+
+/** A connected socket that keeps what it is sent, and how it was closed. */
+function fakeSocket() {
+	const frames: PiServerMessage[] = [];
+	const closed: [number, string][] = [];
+	const socket = {
+		tags: ['pi-session:1'],
+		readyState: 1,
+		send: (data: string) => void frames.push(JSON.parse(data) as PiServerMessage),
+		close: (code: number, reason: string) => void closed.push([code, reason]),
+	};
+	return { socket: socket as unknown as Connection, frames, closed };
+}
+
+/** The sockets over a scripted harness, and their message handler. */
+function scriptedSockets(rewatchDelaysMs?: readonly number[]) {
+	const harness = scriptedHarness();
+	const peer = fakeSocket();
+	const sockets = new PiSessionSockets(harness.harness, {} as never, {} as never, () => [], { rewatchDelaysMs });
+	const { handlers } = sockets.options();
+	if (handlers?.onMessage === undefined) throw new Error('The sockets have no message handler');
+	const { onMessage } = handlers;
+	const watch = () => onMessage(peer.socket, JSON.stringify({ type: 'watch' }));
+	/** Open the request at `index` of those not yet opened with `next`, as a test that picks the order wants. */
+	const openWith = (index: number, next: ConversationWatch) => harness.opening.splice(index, 1)[0]?.(next);
+	/** Open every watch asked for and not yet opened; they are returned, in the order they were asked for. */
+	const open = () => {
+		const pending = harness.opening.splice(0);
+		const watches = pending.map(() => scriptedWatch());
+		pending.forEach((resolve, index) => resolve(watches[index].watch));
+		return watches;
+	};
+	return { ...harness, ...peer, watch, open, openWith };
+}
+
+describe('the session sockets over a scripted harness', () => {
+	it('gives a socket to the latest watch asked for, whichever opens first', async () => {
+		const test = scriptedSockets();
+		const older = scriptedWatch();
+		const newer = scriptedWatch();
+
+		const first = test.watch();
+		const second = test.watch();
+		expect(test.opening).toHaveLength(2);
+		// The older request opens last.
+		test.openWith(1, newer.watch);
+		await second;
+		test.openWith(0, older.watch);
+		await first;
+
+		// Only the newer watch's view reached the socket, and the older one, superseded, was stopped.
+		expect(test.frames.filter((frame) => frame.type === 'view')).toHaveLength(1);
+		await older.stopped;
+
+		// The superseded watch delivers nothing, whatever it is told since; the current one does.
+		older.change();
+		expect(test.frames.filter((frame) => frame.type === 'ops')).toHaveLength(0);
+		newer.change();
+		expect(test.frames.filter((frame) => frame.type === 'ops')).toHaveLength(1);
+	});
+
+	it('stops the watch a socket had when a newer one takes its place', async () => {
+		const test = scriptedSockets();
+		const older = scriptedWatch();
+		const newer = scriptedWatch();
+
+		const first = test.watch();
+		test.openWith(0, older.watch);
+		await first;
+		const second = test.watch();
+		test.openWith(0, newer.watch);
+		await second;
+
+		await older.stopped;
+		expect(test.frames.filter((frame) => frame.type === 'view')).toHaveLength(2);
+		// Nothing of the replaced watch is sent after the view that replaced it.
+		older.change();
+		expect(test.frames.filter((frame) => frame.type === 'ops')).toHaveLength(0);
+		newer.change();
+		expect(test.frames.filter((frame) => frame.type === 'ops')).toHaveLength(1);
+	});
+
+	it('closes the socket once watches keep ending as soon as they start', async () => {
+		// Three delays: as many watches again, then the socket is closed for the client to reconnect, backing off.
+		const test = scriptedSockets([0, 0, 0]);
+		const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+		const live: ReturnType<typeof scriptedWatch>[] = [];
+		const done = test.watch();
+		live.push(...test.open());
+		await done;
+		for (;;) {
+			// Each watch ends once it has sent its view, as pi closing does.
+			const next = live.shift();
+			if (next === undefined) break;
+			next.end();
+			await settle();
+			live.push(...test.open());
+			await settle();
+		}
+		warned.mockRestore();
+
+		// The watch asked for, and one for each delay: none after that.
+		expect(test.frames.filter((frame) => frame.type === 'view')).toHaveLength(4);
+		expect(test.opening).toHaveLength(0);
+		expect(test.closed).toEqual([[1011, "Lost the session's watch"]]);
+	});
+
+	it('watches again at once when a watch ends once, and counts afresh after a watch that lasted', async () => {
+		const test = scriptedSockets([0, 0, 0]);
+		const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+		const first = scriptedWatch();
+		const done = test.watch();
+		test.openWith(0, first.watch);
+		await done;
+		first.end();
+		await settle();
+		// Asked for again, with nothing left to wait for.
+		expect(test.opening).toHaveLength(1);
+		const second = scriptedWatch();
+		test.openWith(0, second.watch);
+		await settle();
+		expect(test.closed).toEqual([]);
+
+		warned.mockRestore();
 	});
 });

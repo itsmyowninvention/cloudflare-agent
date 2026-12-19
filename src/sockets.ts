@@ -5,32 +5,39 @@ import type {
 	EntryId,
 	EntryQuery,
 	RegistryReader,
+	UserInput,
 	WatchEnd,
 } from '@earendil-works/pi-durable';
-import type { Connection, ConnectionContext } from 'agents/lifecycle';
+import type { Connection } from 'agents/lifecycle';
 import type { WebSocketMessage, WebSocketsOptions } from 'agents/websockets';
-import { ROOT_SESSION, type PiHarness, type PiSessionId } from 'agents/harness/pi';
+import { ROOT_SESSION, type PiHarness, type PiSessionId, type PiWhenBusy } from 'agents/harness/pi';
 import type { Models } from '@earendil-works/pi-ai/models';
 import type { PiClientMessage, PiCommandResult, PiServerMessage } from './protocol';
 
 const SESSION_TAG_PREFIX = 'pi-session:';
+/** The tag of a connection whose `?session=` names no session: the rest of it says so. */
+const REFUSED_TAG = 'pi-refused:';
 const SESSION_QUERY = 'session';
+/** A session id, as `agents/harness/pi` names them. */
+const SESSION_ID = /^[1-9][0-9]{0,15}$/;
+const WHEN_BUSY: readonly PiWhenBusy[] = ['followUp', 'steer', 'reject'];
 /** The most entries one `entries` request returns. */
 const MAX_PAGE = 100;
 /** `WebSocket.OPEN`; the constant is not defined on every runtime's global. */
 const OPEN = 1;
+/** A close reason is cut to this, as the protocol takes 123 bytes at most. */
+const MAX_REASON = 100;
+/**
+ * How long to wait before watching again after a watch ended on its own, by
+ * watches lost in a row. The first is at once, as pi closing once is
+ * ordinary; those that follow back off. Past the last, the socket is closed.
+ */
+const REWATCH_DELAYS_MS = [0, 500, 1000, 2000, 4000];
+/** A watch that lasted this long was sound: the watches lost before it are not counted with those after. */
+const STEADY_WATCH_MS = 10_000;
 
 function sessionTag(session: PiSessionId): string {
 	return `${SESSION_TAG_PREFIX}${session}`;
-}
-
-function sessionFromRequest(request: Request, fallback: PiSessionId): string {
-	const session = new URL(request.url).searchParams.get(SESSION_QUERY);
-	if (session === null || session === '') return fallback;
-	if (!/^[1-9][0-9]{0,15}$/.test(session)) {
-		throw new Error(`Invalid pi session ${JSON.stringify(session)}`);
-	}
-	return session;
 }
 
 function sessionOf(tags: readonly string[]): string | undefined {
@@ -38,8 +45,33 @@ function sessionOf(tags: readonly string[]): string | undefined {
 	return tag?.slice(SESSION_TAG_PREFIX.length);
 }
 
+/** Why the connection of `tags` is refused, or undefined when it is served. */
+function refusedOf(tags: readonly string[]): string | undefined {
+	const tag = tags.find((candidate) => candidate.startsWith(REFUSED_TAG));
+	return tag?.slice(REFUSED_TAG.length);
+}
+
+/**
+ * The tags of a connection to `request`: the session it names, or why it
+ * names none, for `onConnect` to refuse it by.
+ */
+function connectionTags(request: Request): string[] {
+	const session = new URL(request.url).searchParams.get(SESSION_QUERY);
+	if (session === null || session === '') return [sessionTag(ROOT_SESSION)];
+	if (SESSION_ID.test(session)) return [sessionTag(session)];
+	return [`${REFUSED_TAG}Invalid pi session ${JSON.stringify(session)}`];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function isEntryId(value: unknown): value is EntryId {
 	return typeof value === 'number' && Number.isSafeInteger(value);
+}
+
+function isWhenBusy(value: unknown): value is PiWhenBusy {
+	return WHEN_BUSY.some((when) => when === value);
 }
 
 /** The client's entry query, checked: only ID bounds and an order. */
@@ -79,6 +111,11 @@ function send(socket: WebSocket, message: PiServerMessage): void {
 	}
 }
 
+/** Run `promise` with no one left to await it, without losing what it fails with. */
+function inBackground(promise: Promise<unknown>, what: string): void {
+	promise.catch((error) => console.error(what, error));
+}
+
 /**
  * App glue: this app's session protocol over the `WebSockets` capability,
  * built only on the harness's public API.
@@ -103,7 +140,14 @@ export class PiSessionSockets {
 	/** The models pi was opened with, for the list sent on connect and the switch. */
 	readonly #models: Pick<Models, 'getModels' | 'getModel'>;
 	readonly #getWebSockets: (tag?: string) => WebSocket[];
+	/** Each socket's current watch. */
 	readonly #watches = new Map<WebSocket, ConversationWatch>();
+	/** How many watches each socket has been asked for, to tell the latest from those it supersedes. */
+	readonly #generations = new WeakMap<WebSocket, number>();
+	/** How many watches in a row each socket lost as soon as it had one. */
+	readonly #lost = new WeakMap<WebSocket, number>();
+	/** How long to wait before watching again, by watches lost in a row. */
+	readonly #rewatchDelaysMs: readonly number[];
 	#closed = false;
 
 	constructor(
@@ -112,18 +156,24 @@ export class PiSessionSockets {
 		registry: RegistryReader,
 		models: Pick<Models, 'getModels' | 'getModel'>,
 		getWebSockets: (tag?: string) => WebSocket[],
+		/** `rewatchDelaysMs`: the delays of `REWATCH_DELAYS_MS`, for a test to shorten. */
+		options: { readonly rewatchDelaysMs?: readonly number[] } = {},
 	) {
 		this.#harness = harness;
 		this.#registry = registry;
 		this.#models = models;
 		this.#getWebSockets = getWebSockets;
+		this.#rewatchDelaysMs = options.rewatchDelaysMs ?? REWATCH_DELAYS_MS;
 	}
 
 	options(): WebSocketsOptions {
 		return {
-			getConnectionTags: (_connection, ctx) => [sessionTag(sessionFromRequest(ctx.request, ROOT_SESSION))],
+			// A throw from here would fail the accept in a way this class does
+			// not control: a request that names no session is tagged instead,
+			// and refused in `onConnect`.
+			getConnectionTags: (_connection, ctx) => connectionTags(ctx.request),
 			handlers: {
-				onConnect: (connection, ctx) => this.#onConnect(connection, ctx),
+				onConnect: (connection) => this.#onConnect(connection),
 				onMessage: (connection, message) => this.#onMessage(connection, message),
 				onClose: (connection) => this.#unwatch(connection),
 				onError: (connection) => this.#unwatch(connection),
@@ -136,22 +186,28 @@ export class PiSessionSockets {
 		if (this.#getWebSockets().length === 0) return;
 		// Sockets are found by tag, not tags by socket, so walk the sessions
 		// and look up each one's tag.
-		for (const { id } of await this.#harness.sessions.list()) {
-			for (const socket of this.#getWebSockets(sessionTag(id))) {
-				await this.#watchOrClose(socket, id);
-			}
-		}
+		const sockets = (await this.#harness.sessions.list()).flatMap(({ id }) =>
+			this.#getWebSockets(sessionTag(id)).map((socket) => ({ socket, session: id })),
+		);
+		// Each socket's watch is its own: none waits for another's.
+		await Promise.all(sockets.map(({ socket, session }) => this.#watchOrClose(socket, session)));
 	}
 
 	async close(): Promise<void> {
 		this.#closed = true;
 		const watches = [...this.#watches.values()];
 		this.#watches.clear();
-		await Promise.all(watches.map((watch) => watch.stop()));
+		await Promise.all(watches.map((watch) => watch.stop().catch((error) => console.error('pi session watch did not stop', error))));
 	}
 
-	async #onConnect(connection: Connection, ctx: ConnectionContext) {
-		const session = sessionFromRequest(ctx.request, ROOT_SESSION);
+	#onConnect(connection: Connection) {
+		const refused = refusedOf(connection.tags);
+		if (refused !== undefined) {
+			this.#refuse(connection, refused);
+			return;
+		}
+		// The session `getConnectionTags` tagged, which is the one commands go to.
+		const session = sessionOf(connection.tags) ?? ROOT_SESSION;
 		send(connection, {
 			type: 'hello',
 			session,
@@ -167,44 +223,85 @@ export class PiSessionSockets {
 	/**
 	 * Give `socket` a new watch of `session`, ending the one it had: send the
 	 * view, then pi's operations for each change.
+	 *
+	 * Calls for one socket can overlap, as `reattach()` and a client's `watch`
+	 * do. The latest call owns the socket, whichever watch opens first: a
+	 * watch opened for a call it superseded is stopped as it opens, and
+	 * nothing of the watch this one replaces is sent after this one's view.
 	 */
 	async #watch(socket: WebSocket, session: PiSessionId, window: ConversationWindow = {}): Promise<void> {
+		const generation = (this.#generations.get(socket) ?? 0) + 1;
+		this.#generations.set(socket, generation);
 		const watch = await this.#harness.session(session).watch(window);
-		if (this.#closed || socket.readyState !== OPEN) {
-			await watch.stop();
+		if (this.#closed || socket.readyState !== OPEN || this.#generations.get(socket) !== generation) {
+			// Wanted no longer: superseded, or its socket or this class closed.
+			inBackground(watch.stop(), 'pi session watch did not stop');
 			return;
 		}
-		// Stop the last watch before this one sends anything, so the client
-		// never gets its operations after this view. Two `#watch` calls for one
-		// socket can overlap, as `reattach()` and a client's `watch` do.
 		const previous = this.#watches.get(socket);
+		// This watch is the socket's from here on. The listener of the last
+		// one checks for that, and sends nothing once it is not, whatever
+		// becomes of stopping it.
 		this.#watches.set(socket, watch);
-		void previous?.stop();
+		if (previous !== undefined) inBackground(previous.stop(), 'pi session watch did not stop');
+		const openedAt = Date.now();
 		let last = watch.value;
 		send(socket, { type: 'view', session, view: last });
+		// The listener awaits nothing, so between its check and its send nothing
+		// else runs: a watch replaced in between cannot send after the check.
 		watch.start(async (call) => {
 			// Pi ends a watch on failure instead of sending a `failed` call.
-			if (call.kind !== 'value') return;
+			if (call.kind !== 'value' || this.#watches.get(socket) !== watch) return;
 			if (socket.readyState !== OPEN) {
-				void this.#unwatch(socket);
+				inBackground(this.#unwatch(socket), 'pi session watch did not stop');
 				return;
 			}
 			last = call.value;
 			send(socket, { type: 'ops', session, ops: call.ops });
 		});
-		void watch.closed.then((end) => this.#ended(socket, session, watch, end, last));
+		inBackground(
+			watch.closed.then((end) => this.#ended(socket, session, watch, end, last, openedAt)),
+			'pi session watch did not end cleanly',
+		);
 	}
 
 	/**
 	 * A watch ended. Unless this class stopped it, pi closed (`ended`) or
 	 * failed (`failed`), or the listener threw: watch again, from right after
 	 * the last entry the socket got. Opening the session reopens pi.
+	 *
+	 * Watches lost one after the other, each as soon as it started, wait
+	 * longer each time, and once the delays run out close the socket instead:
+	 * the client reconnects, backing off, rather than this spinning.
 	 */
-	async #ended(socket: WebSocket, session: PiSessionId, watch: ConversationWatch, end: WatchEnd, last: ConversationView): Promise<void> {
+	async #ended(
+		socket: WebSocket,
+		session: PiSessionId,
+		watch: ConversationWatch,
+		end: WatchEnd,
+		last: ConversationView,
+		openedAt: number,
+	): Promise<void> {
 		if (end.kind === 'stopped' || end.kind === 'aborted') return;
 		if (this.#watches.get(socket) !== watch) return;
 		this.#watches.delete(socket);
 		if (this.#closed || socket.readyState !== OPEN) return;
+		if (end.kind === 'failed') console.error('pi session watch failed', end.error);
+		else if (end.kind === 'listener_error') console.error('pi session watch listener failed', end.error);
+		else console.warn('pi session watch ended', end.kind);
+
+		const lost = Date.now() - openedAt < STEADY_WATCH_MS ? (this.#lost.get(socket) ?? 0) + 1 : 0;
+		this.#lost.set(socket, lost);
+		if (lost > this.#rewatchDelaysMs.length) {
+			this.#lost.delete(socket);
+			this.#close(socket, 1011, "Lost the session's watch");
+			return;
+		}
+		const delay = this.#rewatchDelaysMs[Math.min(lost, this.#rewatchDelaysMs.length - 1)];
+		if (delay > 0) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+		// Meanwhile the socket may have closed, this class stopped, or a
+		// client's `watch` given it one.
+		if (this.#closed || socket.readyState !== OPEN || this.#watches.has(socket)) return;
 		await this.#watchOrClose(socket, session, resumeAfter(last));
 	}
 
@@ -218,64 +315,108 @@ export class PiSessionSockets {
 			await this.#watch(socket, session, window);
 		} catch (error) {
 			console.warn('pi session watch lost', error);
-			try {
-				socket.close(1011, "Lost the session's watch");
-			} catch {
-				// Already closed.
-			}
+			this.#close(socket, 1011, "Lost the session's watch");
 		}
 	}
 
+	/** End the socket's watch, if it has one, as its socket closes or closed. */
 	async #unwatch(socket: WebSocket): Promise<void> {
 		const watch = this.#watches.get(socket);
-		if (!watch) return;
+		if (watch === undefined) return;
 		this.#watches.delete(socket);
-		await watch.stop();
+		await watch.stop().catch((error) => console.error('pi session watch did not stop', error));
+	}
+
+	/** Tell the client why its connection is not served, then close it: the protocol has nothing for it. */
+	#refuse(socket: WebSocket, reason: string): void {
+		send(socket, { type: 'error', message: reason });
+		this.#close(socket, 1008, reason);
+	}
+
+	/** Close `socket` with `code` and `reason`, unless it already closed. */
+	#close(socket: WebSocket, code: number, reason: string): void {
+		try {
+			socket.close(code, reason.slice(0, MAX_REASON));
+		} catch {
+			// Already closed.
+		}
 	}
 
 	async #onMessage(connection: Connection, raw: WebSocketMessage) {
 		if (typeof raw !== 'string') return;
-		let message: PiClientMessage;
+		// A connection `onConnect` refused is closed, and is not served meanwhile.
+		if (refusedOf(connection.tags) !== undefined) return;
+		let parsed: unknown;
 		try {
-			message = JSON.parse(raw) as PiClientMessage;
+			parsed = JSON.parse(raw);
 		} catch {
 			send(connection, { type: 'error', message: 'Malformed JSON' });
 			return;
 		}
+		// JSON parses to any value: a command is an object that names its type.
+		if (!isRecord(parsed) || typeof parsed.type !== 'string') {
+			send(connection, { type: 'error', message: 'Malformed message' });
+			return;
+		}
+		const message = parsed as unknown as PiClientMessage;
 		const session = sessionOf(connection.tags) ?? ROOT_SESSION;
+		// Only an `id` as the protocol has it is answered by name.
+		const id = typeof message.id === 'string' ? message.id : undefined;
 		try {
 			const result = await this.#dispatch(connection, session, message);
-			if (message.id !== undefined) {
-				send(connection, { type: 'result', id: message.id, result });
-			}
+			if (id !== undefined) send(connection, { type: 'result', id, result });
 		} catch (error) {
 			send(connection, {
 				type: 'error',
-				...(message.id === undefined ? {} : { id: message.id }),
+				...(id === undefined ? {} : { id }),
 				message: error instanceof Error ? error.message : String(error),
 			});
 		}
 	}
 
+	/**
+	 * Run one command. What it carries comes over the socket, so its shape is
+	 * checked before it reaches the session, which trusts its callers.
+	 */
 	async #dispatch(connection: Connection, session: PiSessionId, message: PiClientMessage): Promise<PiCommandResult> {
 		const handle = this.#harness.session(session);
 		switch (message.type) {
-			case 'submit':
-				return await handle.submit(message.input, {
-					...(message.whenBusy ? { whenBusy: message.whenBusy } : {}),
-					...(message.operationId ? { operationId: message.operationId } : {}),
+			case 'submit': {
+				const { input, whenBusy, operationId } = message;
+				// The input is a message's content: its text, or its parts.
+				if (!(typeof input === 'string' || Array.isArray(input))) {
+					throw new Error('Invalid input');
+				}
+				if (whenBusy !== undefined && !isWhenBusy(whenBusy)) {
+					throw new Error('Invalid whenBusy');
+				}
+				if (operationId !== undefined && (typeof operationId !== 'string' || operationId === '')) {
+					throw new Error('Invalid operationId');
+				}
+				return await handle.submit(input as UserInput, {
+					...(whenBusy === undefined ? {} : { whenBusy }),
+					...(operationId === undefined ? {} : { operationId }),
 				});
+			}
 			case 'abort':
 				return await handle.abort();
-			case 'reset':
-				await handle.reset(message.handoff);
-				return null;
-			case 'model': {
-				const { provider, id } = message.model;
-				if (this.#models.getModel(provider, id) === undefined) {
-					throw new Error(`No model ${JSON.stringify(message.model)}`);
+			case 'reset': {
+				const { handoff } = message;
+				if (handoff !== undefined && typeof handoff !== 'string') {
+					throw new Error('Invalid handoff');
 				}
-				await handle.setModel({ provider, id });
+				await handle.reset(handoff);
+				return null;
+			}
+			case 'model': {
+				const { model } = message;
+				if (!isRecord(model) || typeof model.provider !== 'string' || typeof model.id !== 'string') {
+					throw new Error('Invalid model');
+				}
+				if (this.#models.getModel(model.provider, model.id) === undefined) {
+					throw new Error(`No model ${JSON.stringify(model)}`);
+				}
+				await handle.setModel({ provider: model.provider, id: model.id });
 				return null;
 			}
 			case 'watch':
