@@ -6,29 +6,37 @@
  * A `?token=` in the page's own URL is taken as the token, stored, and removed from
  * the address bar, so a link can hand it over without leaving it in history.
  */
+import { readStorage, writeStorage } from './storage';
 
 const TOKEN_KEY = 'agent-token';
 const TOKEN_QUERY = 'token';
+/** The Worker's endpoint that says whether it accepts a token. */
+const SESSION_PATH = '/api/session';
 
-/** The token to start with: the one in the URL, else the stored one. */
+/**
+ * The token to start with: the one in the URL, else the stored one. A
+ * `?token=` in the URL is removed from the address bar whatever it holds: an
+ * empty one is no token, so the stored one is used instead.
+ */
 export function initialToken(): string | null {
 	const url = new URL(window.location.href);
 	const fromUrl = url.searchParams.get(TOKEN_QUERY);
-	if (fromUrl) {
-		localStorage.setItem(TOKEN_KEY, fromUrl);
-		url.searchParams.delete(TOKEN_QUERY);
-		window.history.replaceState(null, '', url.href);
-		return fromUrl;
-	}
-	return localStorage.getItem(TOKEN_KEY);
+	if (fromUrl === null) return readStorage(TOKEN_KEY);
+	url.searchParams.delete(TOKEN_QUERY);
+	window.history.replaceState(null, '', url.href);
+	if (fromUrl === '') return readStorage(TOKEN_KEY);
+	// Kept for the next visit as far as storage takes it: this page has it either way.
+	writeStorage(TOKEN_KEY, fromUrl);
+	return fromUrl;
 }
 
+/** Keep `token` for the next visit. */
 export function storeToken(token: string): void {
-	localStorage.setItem(TOKEN_KEY, token);
+	writeStorage(TOKEN_KEY, token);
 }
 
 export function clearToken(): void {
-	localStorage.removeItem(TOKEN_KEY);
+	writeStorage(TOKEN_KEY, null);
 }
 
 /** The query the socket's URL carries. */
@@ -41,14 +49,27 @@ export function socketQuery(token: string): Record<string, string> {
  * request without it is refused with 401 before it reaches an agent.
  *
  * Resolves with the model a new session runs on, as `provider/model`, or with
- * null when the Worker refuses the token.
+ * null when the Worker refuses the token. Rejects, with a message for the
+ * page to show, when the Worker cannot say: it cannot be reached, it answers
+ * with another error, or its answer is not the one this page expects.
  */
 export async function verifyToken(token: string): Promise<string | null> {
-	const response = await fetch('/api/session', {
-		headers: { Authorization: `Bearer ${token}` },
-	});
+	let response: Response;
+	try {
+		response = await fetch(SESSION_PATH, {
+			headers: { Authorization: `Bearer ${token}` },
+		});
+	} catch {
+		throw new Error('Could not reach the server. Try again.');
+	}
 	if (response.status === 401) return null;
-	if (!response.ok) throw new Error(`The Worker answered ${response.status}`);
-	const body = (await response.json()) as { model?: unknown };
-	return typeof body.model === 'string' ? body.model : '';
+	if (!response.ok) throw new Error(`The server answered ${response.status}.`);
+	const body: unknown = await response.json().catch(() => {
+		throw new Error('The server answered with a malformed body.');
+	});
+	const model = typeof body === 'object' && body !== null ? (body as { model?: unknown }).model : undefined;
+	if (typeof model !== 'string' || model === '') {
+		throw new Error('The server answered without naming a model.');
+	}
+	return model;
 }
