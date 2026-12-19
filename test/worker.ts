@@ -26,6 +26,8 @@ export { Assistant, default } from '../src/index';
 
 const RELEASE_KEY = 'test:gate:release';
 const GATE_RUNS_KEY = 'test:gate:runs';
+/** How long a wait with no way out otherwise fails, so that a test hangs no longer than this. */
+const DEADLINE_MS = 20_000;
 
 function textOf(content: Message['content'] | undefined): string {
 	if (content === undefined) return '';
@@ -117,13 +119,15 @@ export class PiHarnessTestObject extends DurableObject<Env> {
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		const faux = this.#faux;
+		const first = faux.models[0];
+		if (first === undefined) throw new Error('The faux provider lists no model');
 		// The faux provider, as `fauxProvider()` builds it, with a second model to
 		// switch to, which the same script answers.
 		this.models.setProvider(
 			createProvider({
 				id: faux.provider,
 				auth: { apiKey: { name: 'Faux', resolve: async () => ({ auth: {} }) } },
-				models: [...faux.models, { ...faux.models[0], id: 'faux-slow', name: 'Faux, second' }],
+				models: [...faux.models, { ...first, id: 'faux-slow', name: 'Faux, second' }],
 				api: {
 					stream: faux.stream,
 					streamSimple: faux.streamSimple,
@@ -149,9 +153,10 @@ export class PiHarnessTestObject extends DurableObject<Env> {
 		return this.harness.wait(operationId, session ? { session } : {});
 	}
 
-	/** Reset the root session's context. */
+	/** Reset the root session's context, and the gate with it, so that a later prompt waits again. */
 	async reset(): Promise<void> {
 		await this.harness.session().reset();
+		await this.ctx.storage.delete([RELEASE_KEY, GATE_RUNS_KEY]);
 	}
 
 	/** Write a file into the workspace, as a test's setup. */
@@ -174,21 +179,41 @@ export class PiHarnessTestObject extends DurableObject<Env> {
 		await this.ctx.storage.put(RELEASE_KEY, true);
 	}
 
-	/** Watch the root session through one run: the view projected from its last value. */
+	/**
+	 * Watch the root session through one run: the view projected from its last
+	 * value. Fails, rather than hangs, when no run ends within `DEADLINE_MS`.
+	 */
 	async watch(): Promise<string> {
 		const watch = await this.harness.session().watch();
 		const transcript = this.#transcript();
 		let sawRun = false;
 		let view = projectView(transcript.merge(watch.value));
-		await new Promise<void>((resolve) => {
-			watch.start(async (call) => {
-				if (call.kind !== 'value') return;
-				view = projectView(transcript.merge(call.value));
-				if (view.running) sawRun = true;
-				if (sawRun && !view.running) resolve();
+		try {
+			await new Promise<void>((resolve, reject) => {
+				const timer = setTimeout(() => reject(new Error('The run did not end in time')), DEADLINE_MS);
+				const fail = (error: unknown) => {
+					clearTimeout(timer);
+					reject(error instanceof Error ? error : new Error(String(error)));
+				};
+				watch.start(async (call) => {
+					if (call.kind !== 'value') return;
+					try {
+						view = projectView(transcript.merge(call.value));
+					} catch (error) {
+						fail(error);
+						return;
+					}
+					if (view.running) sawRun = true;
+					if (sawRun && !view.running) {
+						clearTimeout(timer);
+						resolve();
+					}
+				});
 			});
-		});
-		await watch.stop();
+		} finally {
+			// Ended however the wait came out, or it would notify for the object's lifetime.
+			await watch.stop();
+		}
 		// JSON, so the RPC type stays shallow for the test's type checker.
 		return JSON.stringify(view);
 	}
@@ -243,7 +268,9 @@ export class PiHarnessTestObject extends DurableObject<Env> {
 		}
 		const { submissionId } = state.outcome.result;
 		if (submissionId === undefined) throw new Error('Nothing was compacted');
-		await (await pi.submission(submissionId, BG))?.wait(BG);
+		const submission = await pi.submission(submissionId, BG);
+		if (submission === undefined) throw new Error(`The compaction's submission ${submissionId} is gone`);
+		await submission.wait(BG);
 	}
 
 	/**
@@ -273,8 +300,11 @@ export class PiHarnessTestObject extends DurableObject<Env> {
 				const runs = ((await storage.get<number>(GATE_RUNS_KEY)) ?? 0) + 1;
 				await storage.put(GATE_RUNS_KEY, runs);
 				api.output(`run ${runs}\n`);
+				const deadline = Date.now() + DEADLINE_MS;
 				while (!(await storage.get<boolean>(RELEASE_KEY))) {
 					context.abortSignal?.throwIfAborted();
+					// A test that never releases the gate fails here, not by hanging.
+					if (Date.now() > deadline) throw new Error('The gate was never released');
 					await new Promise((resolve) => setTimeout(resolve, 20));
 				}
 				return { output: [{ type: 'text', text: `released after ${runs} runs` }] };
