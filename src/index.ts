@@ -35,18 +35,35 @@ function createAgentModels(env: Env): MutableModels {
 	return models;
 }
 
+const encoder = new TextEncoder();
+
+/**
+ * Whether `presented` is the secret `token`, in time that does not depend on
+ * the token's bytes: each is hashed first, which also brings them to the one
+ * length the comparison takes.
+ */
+async function secretMatches(presented: string, token: string): Promise<boolean> {
+	const digest = (text: string) => crypto.subtle.digest('SHA-256', encoder.encode(text));
+	const [given, wanted] = await Promise.all([digest(presented), digest(token)]);
+	return crypto.subtle.timingSafeEqual(given, wanted);
+}
+
 /**
  * Refuses a request that does not carry the `AGENT_TOKEN` secret, as a Bearer token or,
  * because browsers cannot set an `Authorization` header on a WebSocket upgrade, as a
  * `token` query parameter.
+ *
+ * A secret that is set but empty refuses everything: `required` in
+ * wrangler.jsonc asks that it be set, not that it hold anything, and an empty
+ * one would be carried by any request with an empty token of its own.
  * https://developers.cloudflare.com/agents/runtime/routing/authentication/
  */
-function checkAgentToken(request: Request, token: string): Response | undefined {
+async function checkAgentToken(request: Request, token: string): Promise<Response | undefined> {
 	const authorization = request.headers.get('Authorization');
 	const presented = authorization?.startsWith('Bearer ')
 		? authorization.slice('Bearer '.length)
 		: new URL(request.url).searchParams.get('token');
-	if (presented !== token) {
+	if (presented === null || token === '' || !(await secretMatches(presented, token))) {
 		return new Response('Unauthorized', { status: 401 });
 	}
 	return undefined;
@@ -98,19 +115,27 @@ export class Assistant extends DurableObject<Env> {
 	// Plain HTTP, for scripts: a POST sends a prompt and waits for the answer, a DELETE
 	// starts a new context, and anything else returns the transcript.
 	async onRequest(request: Request): Promise<Response> {
-		if (request.method === 'DELETE') {
-			await this.harness.session().reset();
-			return new Response(null, { status: 204 });
+		try {
+			if (request.method === 'DELETE') {
+				await this.harness.session().reset();
+				return new Response(null, { status: 204 });
+			}
+			if (request.method !== 'POST') {
+				return Response.json(await this.harness.messages());
+			}
+			const prompt = (await request.text()).trim();
+			if (prompt === '') {
+				return new Response('Prompt is empty', { status: 400 });
+			}
+			const { status, text } = await this.harness.prompt(prompt);
+			return Response.json({ status, text });
+		} catch (error) {
+			// The agent could not answer, as when its model refuses the request: the
+			// key is invalid, or the plan is out of budget. The cause is logged, as
+			// it may name the provider; the caller gets an answer it can rely on.
+			console.error('The agent did not answer over HTTP', error);
+			return Response.json({ error: 'The agent did not answer' }, { status: 502 });
 		}
-		if (request.method !== 'POST') {
-			return Response.json(await this.harness.messages());
-		}
-		const prompt = (await request.text()).trim();
-		if (prompt === '') {
-			return new Response('Prompt is empty', { status: 400 });
-		}
-		const { status, text } = await this.harness.prompt(prompt);
-		return Response.json({ status, text });
 	}
 
 	/**
@@ -119,15 +144,24 @@ export class Assistant extends DurableObject<Env> {
 	 * the provider it names.
 	 */
 	async #followAvailableModels(): Promise<void> {
-		for (const { id } of await this.harness.sessions.list()) {
-			const session = this.harness.session(id);
-			const watch = await session.watch();
-			const named = (watch.value.docs['pi.agent'] as AgentState | undefined)?.model;
-			await watch.stop();
-			if (named !== undefined && this.models.getModel(named.provider, named.modelId) === undefined) {
-				await session.setModel(DEFAULT_MODEL);
-			}
-		}
+		// Each session is checked on its own: none waits for another.
+		await Promise.all(
+			(await this.harness.sessions.list()).map(async ({ id }) => {
+				const session = this.harness.session(id);
+				const watch = await session.watch();
+				let named: AgentState['model'] | undefined;
+				try {
+					named = (watch.value.docs['pi.agent'] as AgentState | undefined)?.model;
+				} finally {
+					// Ended whatever reading the session comes to, or it would notify
+					// for as long as this object lives.
+					await watch.stop();
+				}
+				if (named !== undefined && this.models.getModel(named.provider, named.modelId) === undefined) {
+					await session.setModel(DEFAULT_MODEL);
+				}
+			}),
+		);
 	}
 }
 
@@ -138,7 +172,7 @@ export default {
 		if (new URL(request.url).pathname === '/api/session') {
 			// A fresh session id for the page to open its WebSocket against, and the
 			// model it will run on. The page also uses it to check its token.
-			const refused = check(request);
+			const refused = await check(request);
 			return refused ?? Response.json({ session: crypto.randomUUID(), model: DEFAULT_MODEL_NAME });
 		}
 		return (

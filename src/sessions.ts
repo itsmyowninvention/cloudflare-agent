@@ -3,6 +3,7 @@
  * is an agent: its name is the id, and the Worker keeps its transcript, so the
  * page only has to remember which ones it opened to let the user go back.
  */
+import { readStorage, writeStorage } from './storage';
 
 export type SessionInfo = {
 	readonly id: string;
@@ -15,22 +16,53 @@ const SESSIONS_KEY = 'pi-sessions';
 const LIMIT = 30;
 const TITLE_LENGTH = 40;
 
+/** `title` cut to the length a session's name may have, whole characters only. */
+function truncateTitle(title: string): string {
+	return Array.from(title).slice(0, TITLE_LENGTH).join('');
+}
+
+/** `sessions` with each session at most once: of two with one id, the first stays. */
+function unique(sessions: readonly SessionInfo[]): SessionInfo[] {
+	const seen = new Set<string>();
+	return sessions.filter((session) => {
+		if (seen.has(session.id)) return false;
+		seen.add(session.id);
+		return true;
+	});
+}
+
+/**
+ * The sessions this browser opened, newest first. What is stored is checked
+ * first, as another tab, an older version, or damage may have left it in
+ * another shape or order.
+ */
 export function loadSessions(): SessionInfo[] {
 	try {
-		const stored: unknown = JSON.parse(localStorage.getItem(SESSIONS_KEY) ?? '[]');
+		const stored: unknown = JSON.parse(readStorage(SESSIONS_KEY) ?? '[]');
 		if (!Array.isArray(stored)) return [];
-		return stored.flatMap((item) => {
-			if (typeof item !== 'object' || item === null) return [];
+		const sessions: SessionInfo[] = [];
+		for (const item of stored) {
+			if (typeof item !== 'object' || item === null) continue;
 			const { id, title, updatedAt } = item as Record<string, unknown>;
-			return typeof id === 'string' && typeof title === 'string' && typeof updatedAt === 'number' ? [{ id, title, updatedAt }] : [];
-		});
+			if (typeof id === 'string' && typeof title === 'string' && typeof updatedAt === 'number') {
+				sessions.push({ id, title, updatedAt });
+			}
+		}
+		// Newest first, as this module keeps the list: `saveSessions` keeps the
+		// first of it.
+		return unique(sessions).sort((a, b) => b.updatedAt - a.updatedAt);
 	} catch {
 		return [];
 	}
 }
 
+/**
+ * Keep the list, newest first, as far as local storage takes it. A full or
+ * blocked store loses this browser's way back to older sessions, not the
+ * sessions: the Worker keeps those.
+ */
 export function saveSessions(sessions: readonly SessionInfo[]): void {
-	localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions.slice(0, LIMIT)));
+	writeStorage(SESSIONS_KEY, JSON.stringify(sessions.slice(0, LIMIT)));
 }
 
 /** `sessions` with `id` first, titled `title` when it has none. */
@@ -38,7 +70,7 @@ export function touchSession(sessions: readonly SessionInfo[], id: string, title
 	const known = sessions.find((session) => session.id === id);
 	const next: SessionInfo = {
 		id,
-		title: known?.title || title.slice(0, TITLE_LENGTH),
+		title: known?.title || truncateTitle(title),
 		updatedAt: Date.now(),
 	};
 	return [next, ...sessions.filter((session) => session.id !== id)];
@@ -46,6 +78,6 @@ export function touchSession(sessions: readonly SessionInfo[], id: string, title
 
 /** `title` for `id`, left where it is in the list. */
 export function renameSession(sessions: readonly SessionInfo[], id: string, title: string): SessionInfo[] {
-	const name = title.slice(0, TITLE_LENGTH);
+	const name = truncateTitle(title);
 	return sessions.map((session) => (session.id === id && session.title !== name ? { ...session, title: name } : session));
 }

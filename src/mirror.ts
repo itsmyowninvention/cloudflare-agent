@@ -7,11 +7,14 @@ import {
 	type EntryQuery,
 	type TranscriptView,
 } from '@earendil-works/pi-durable';
+import { randomId } from './id';
 import type { PiClientMessage, PiEntriesPage, PiServerMessage } from './protocol';
 import { EMPTY_VIEW, projectView, type PiSessionView } from './view';
 
 /** Entries one "load earlier" or "load missing" asks the server for. */
 const PAGE_SIZE = 50;
+/** How long a page request waits for its answer. */
+const PAGE_TIMEOUT_MS = 15_000;
 
 type PendingPage = {
 	readonly resolve: (page: PiEntriesPage) => void;
@@ -29,9 +32,15 @@ export type PiSend = (message: PiClientMessage) => void;
  * entries a stall or reconnect skipped, load on demand with `entries`
  * requests. Pure state, no React, so the browser hook and the tests run
  * the same code.
+ *
+ * Constructing one does nothing but allocate its transcript. The hook that
+ * owns it creates it while rendering, and a render React discards is never
+ * closed: anything that needs closing belongs in `open()`, which `close()`
+ * ends.
  */
 export class PiSessionMirror {
 	readonly #onChange: (view: PiSessionView) => void;
+	readonly #pageTimeoutMs: number;
 	/** The open socket's send, between `open()` and `close()`. */
 	#send: PiSend | undefined;
 	readonly #transcript: ConversationTranscript;
@@ -40,9 +49,10 @@ export class PiSessionMirror {
 	#view: ConversationView | null = null;
 	#projected: PiSessionView = EMPTY_VIEW;
 
-	/** `onChange`: the projected view changed. */
-	constructor(onChange: (view: PiSessionView) => void) {
+	/** `onChange`: the projected view changed. `pageTimeoutMs`: how long a page request waits for its answer. */
+	constructor(onChange: (view: PiSessionView) => void, options: { readonly pageTimeoutMs?: number } = {}) {
 		this.#onChange = onChange;
+		this.#pageTimeoutMs = options.pageTimeoutMs ?? PAGE_TIMEOUT_MS;
 		this.#transcript = new ConversationTranscript((query) => this.#loadPage(query), { pageSize: PAGE_SIZE });
 	}
 
@@ -55,17 +65,23 @@ export class PiSessionMirror {
 	 * transcript has, so a reconnect gets only what it missed.
 	 */
 	open(send: PiSend): void {
+		// Pages still loading were asked of another socket, which would answer
+		// them, if at all: they have to be asked again.
+		this.#rejectPages();
 		this.#send = send;
 		const from = this.#transcript.resume?.from;
 		send({ type: 'watch', ...(from === undefined ? {} : { from }) });
 	}
 
-	/** The socket closed: pages it was loading will not arrive. */
+	/**
+	 * The socket closed: pages it was loading will not arrive, and the
+	 * operations of the next socket apply to the view it starts with, not to
+	 * this one's.
+	 */
 	close(): void {
 		this.#send = undefined;
-		const pages = [...this.#pages.values()];
-		this.#pages.clear();
-		for (const page of pages) page.reject(new Error('Disconnected'));
+		this.#view = null;
+		this.#rejectPages();
 	}
 
 	/** Take one server message. */
@@ -107,13 +123,37 @@ export class PiSessionMirror {
 		this.#onChange(projected);
 	}
 
+	/**
+	 * Ask the socket for a page. Settled by the `result` or `error` that
+	 * carries its id, by `close()`, or when the answer does not come in
+	 * time: a request left pending would have its caller loading forever.
+	 */
 	#loadPage(query: Omit<EntryQuery, 'conversationId'>): Promise<PiEntriesPage> {
-		const id = crypto.randomUUID();
+		const id = randomId();
 		const send = this.#send;
 		if (send === undefined) return Promise.reject(new Error('Disconnected'));
 		return new Promise((resolve, reject) => {
-			this.#pages.set(id, { resolve, reject });
-			send({ type: 'entries', id, query, limit: PAGE_SIZE });
+			const timer = setTimeout(() => {
+				if (this.#pages.delete(id)) reject(new Error('The server did not answer in time'));
+			}, this.#pageTimeoutMs);
+			this.#pages.set(id, {
+				resolve: (page) => {
+					clearTimeout(timer);
+					resolve(page);
+				},
+				reject: (error) => {
+					clearTimeout(timer);
+					reject(error);
+				},
+			});
+			try {
+				send({ type: 'entries', id, query, limit: PAGE_SIZE });
+			} catch (error) {
+				// The socket would not take it, so no answer will come for it.
+				this.#pages.delete(id);
+				clearTimeout(timer);
+				reject(error instanceof Error ? error : new Error('Disconnected'));
+			}
 		});
 	}
 
@@ -124,5 +164,11 @@ export class PiSessionMirror {
 		this.#pages.delete(message.id);
 		if (message.type === 'error') page.reject(new Error(message.message));
 		else page.resolve(message.result as PiEntriesPage);
+	}
+
+	#rejectPages(): void {
+		const pages = [...this.#pages.values()];
+		this.#pages.clear();
+		for (const page of pages) page.reject(new Error('Disconnected'));
 	}
 }

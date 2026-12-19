@@ -6,9 +6,19 @@
 		<link rel="icon" href="/favicon.ico" />
 		<title>Pi agent</title>
 		<script>
+			// The theme, before the page paints. A copy of src/theme.ts, which
+			// cannot be imported here without waiting for the page to load:
+			// keep the two in step.
 			(() => {
-				const stored = localStorage.getItem('theme');
-				const mode = stored || 'light';
+				let mode = null;
+				try {
+					const stored = localStorage.getItem('theme');
+					// Anything else, as an older or a hand-edited value, is not a mode.
+					if (stored === 'light' || stored === 'dark') mode = stored;
+				} catch {
+					// Storage is blocked: the OS's preference decides.
+				}
+				mode ??= window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 				document.documentElement.setAttribute('data-mode', mode);
 				document.documentElement.style.colorScheme = mode;
 			})();
