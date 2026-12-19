@@ -27,22 +27,27 @@ on:
 permissions:
   contents: read
 
-# Never deploy twice at once. A push that arrives during a deploy waits for its
-# turn instead of cancelling it.
-concurrency:
-  group: deploy-production
-  cancel-in-progress: false
-
 jobs:
   deploy:
     name: Deploy to Cloudflare
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
+    # Never deploy twice at once. A push that arrives during a deploy waits for
+    # its turn instead of cancelling it. On the job, not the workflow: a run
+    # dispatched from another branch has this job skipped, and takes no turn
+    # in the queue, where it would replace a deploy waiting there.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
     timeout-minutes: 30
     env:
       WRANGLER_SEND_METRICS: 'false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here pushes, and `pnpm install` runs the dependencies' own
+          # scripts in this checkout: leave the token out of .git/config.
+          persist-credentials: false
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
