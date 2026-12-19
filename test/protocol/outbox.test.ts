@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { routeAgentRequest } from 'agents';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PiCommandOutbox } from '../../src/outbox';
 import type { PiServerMessage } from '../../src/protocol';
 import type { PiSessionView } from '../../src/view';
@@ -100,5 +100,36 @@ describe('the client command outbox', () => {
 			(message) => message.role === 'user' && message.parts.some((part) => part.type === 'text' && part.text === 'echo once'),
 		);
 		expect(prompts).toHaveLength(1);
+	});
+
+	it('keeps a command sent while no socket was open, and sends it when one opens', () => {
+		const outbox = new PiCommandOutbox();
+		const sent: string[] = [];
+		const abort = { type: 'abort', id: 'a1' } as const;
+		outbox.keep(abort);
+
+		outbox.sendPending((data) => sent.push(data));
+		expect(sent).toEqual([JSON.stringify(abort)]);
+		// Answered, it is not sent again.
+		outbox.receive({ type: 'result', id: 'a1', result: true });
+		outbox.sendPending((data) => sent.push(data));
+		expect(sent).toHaveLength(1);
+		expect(outbox.pending()).toEqual([]);
+	});
+
+	it('drops the oldest commands past its limit, and every one past its age', () => {
+		const now = Date.now();
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+		try {
+			const outbox = new PiCommandOutbox();
+			const ids = Array.from({ length: 51 }, (_, i) => outbox.submit(`prompt ${i}`).id);
+			// Fifty are kept, the newest: the first is past the limit.
+			expect(outbox.pending().map((command) => command.id)).toEqual(ids.slice(1));
+			// An hour on, they are past their age too.
+			clock.mockReturnValue(now + 60 * 60 * 1000);
+			expect(outbox.pending()).toEqual([]);
+		} finally {
+			clock.mockRestore();
+		}
 	});
 });

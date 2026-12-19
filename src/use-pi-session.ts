@@ -1,6 +1,7 @@
 import type { EntryId } from '@earendil-works/pi-durable';
 import { useAgent } from 'agents/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { randomId } from './id';
 import { PiSessionMirror } from './mirror';
 import { PiCommandOutbox } from './outbox';
 import { EMPTY_VIEW } from './view';
@@ -16,6 +17,11 @@ type State = SessionView & {
 	readonly models: readonly ModelInfo[];
 	/** A page of earlier or missing messages is loading. */
 	readonly loading: boolean;
+	/**
+	 * Why the server would not run the last command, until one succeeds. Kept
+	 * apart from the session's own `error`, which the next view sets again.
+	 */
+	readonly commandError: string | null;
 };
 
 const INITIAL_STATE: State = {
@@ -24,6 +30,7 @@ const INITIAL_STATE: State = {
 	catalog: [],
 	models: [],
 	loading: false,
+	commandError: null,
 };
 
 /**
@@ -40,7 +47,7 @@ const INITIAL_STATE: State = {
  */
 export function usePiSession(object: string, query: Record<string, string>) {
 	const [state, setState] = useState<State>(INITIAL_STATE);
-	// Unanswered submits, sent again each time the socket opens.
+	// Unanswered commands, sent again each time the socket opens.
 	const [outbox] = useState(() => new PiCommandOutbox());
 	// The session as the client has it. Another object starts from a clean
 	// slate.
@@ -77,8 +84,12 @@ export function usePiSession(object: string, query: Record<string, string>) {
 				case 'hello':
 					setState((current) => ({ ...current, catalog: message.tools, models: message.models }));
 					return;
+				case 'result':
+					// A command succeeded: whatever the last one failed on is over.
+					setState((current) => (current.commandError === null ? current : { ...current, commandError: null }));
+					return;
 				case 'error':
-					setState((current) => ({ ...current, error: message.message }));
+					setState((current) => ({ ...current, commandError: message.message }));
 					return;
 				default:
 					return;
@@ -104,13 +115,27 @@ export function usePiSession(object: string, query: Record<string, string>) {
 		outbox.sendPending((data) => agent.send(data));
 	}, [state.status, agent, mirror, outbox]);
 
+	/**
+	 * Send `command`. With no socket open, or one that closed as it took the
+	 * command, the command is kept for the next, as its answer can find it by
+	 * its `id`: nothing the user asked for is dropped because the socket
+	 * dropped.
+	 */
 	const send = useCallback(
-		(message: ClientMessage) => {
+		(command: ClientMessage) => {
 			if (agent.readyState === WebSocket.OPEN) {
-				agent.send(JSON.stringify(message));
+				try {
+					agent.send(JSON.stringify(command));
+					return;
+				} catch {
+					// Closed in between: kept below, for the next socket.
+				}
 			}
+			const { id } = command;
+			// An `entries` page is the mirror's to ask for, and never comes by here.
+			if (id !== undefined && command.type !== 'entries') outbox.keep({ ...command, id });
 		},
-		[agent],
+		[agent, outbox],
 	);
 
 	/**
@@ -123,12 +148,15 @@ export function usePiSession(object: string, query: Record<string, string>) {
 		[send, outbox],
 	);
 
-	const abort = useCallback(() => send({ type: 'abort', id: crypto.randomUUID() }), [send]);
+	const abort = useCallback(() => send({ type: 'abort', id: randomId() }), [send]);
 
-	const reset = useCallback(() => send({ type: 'reset', id: crypto.randomUUID() }), [send]);
+	const reset = useCallback(() => send({ type: 'reset', id: randomId() }), [send]);
 
 	/** Change the session's model. Its next request goes to the new one. */
-	const setModel = useCallback((model: ModelInfo) => send({ type: 'model', id: crypto.randomUUID(), model }), [send]);
+	const setModel = useCallback((model: ModelInfo) => send({ type: 'model', id: randomId(), model }), [send]);
+
+	// Page loads in flight, by mirror: `loading` shows until the last of them settles.
+	const loads = useRef(new WeakMap<PiSessionMirror, number>());
 
 	/** Run one page load of this object's mirror, showing `loading` meanwhile. */
 	const load = useCallback(
@@ -137,12 +165,17 @@ export function usePiSession(object: string, query: Record<string, string>) {
 				// Another object's state took this one's place.
 				if (currentMirror.current === mirror) setState(change);
 			};
-			update((current) => ({ ...current, loading: true }));
-			loading
-				// The server's `error` frame shows its failure; a dropped socket
-				// shows as the connection status, and the user can try again.
-				.catch(() => {})
-				.finally(() => update((current) => ({ ...current, loading: false })));
+			loads.current.set(mirror, (loads.current.get(mirror) ?? 0) + 1);
+			update((current) => (current.loading ? current : { ...current, loading: true }));
+			const settled = () => {
+				const left = (loads.current.get(mirror) ?? 1) - 1;
+				loads.current.set(mirror, left);
+				// Loads can overlap: the last to settle hides `loading`.
+				if (left === 0) update((current) => ({ ...current, loading: false }));
+			};
+			// The server's `error` frame shows a failed load; a dropped socket
+			// shows as the connection status, and the user can try again.
+			loading.then(settled, settled);
 		},
 		[mirror],
 	);
