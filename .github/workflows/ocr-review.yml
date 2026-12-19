@@ -11,7 +11,9 @@
 # fork cannot read it: its review fails, and it cannot be merged.
 #
 # The third-party actions are pinned to the commit of the release named next
-# to each. Update the two together.
+# to each. Update the two together. For OpenCodeReview, check then that the
+# report "Block the merge on findings" reads still has the shape it expects,
+# which it says there.
 name: OCR code review
 
 on:
@@ -74,6 +76,9 @@ jobs:
 
             // Higher is more severe. A finding with any other severity always blocks.
             const SEVERITIES = ['critical', 'high', 'medium', 'low'];
+            // How a review's manifest says which version of itself it is, as
+            // OpenCodeReview's internal/session/manifest.go defines it.
+            const MANIFEST_SCHEMA = 'ocr.run-manifest/v1';
             const rank = (severity) => {
               const index = SEVERITIES.indexOf(String(severity).toLowerCase());
               return index === -1 ? 0 : SEVERITIES.length - index;
@@ -94,7 +99,10 @@ jobs:
 
             // The action leaves its raw report in the runner's temp directory.
             // Its outputs carry counts only, and not whether the review covered
-            // every file.
+            // every file. Where it writes the report, and the fields read
+            // below (the manifest's terminal_state and coverage.failed, and
+            // comments), are its internals, pinned by the commit of the
+            // action: on moving that pin, check they still hold.
             let report = null;
             const temp = process.env.RUNNER_TEMP || '';
             if (fs.existsSync(temp)) {
@@ -118,11 +126,25 @@ jobs:
 
             const findings = Array.isArray(report.comments) ? report.comments : [];
             const blocking = findings.filter(blocks);
-            const manifest = report.manifest || {};
-            const state = manifest.terminal_state || report.status || '';
-            const missed = ((manifest.coverage && manifest.coverage.failed) || [])
-              .map((file) => file && file.path)
-              .filter(Boolean);
+            const manifest = report.manifest;
+            const state = (manifest && manifest.terminal_state) || report.status || '';
+            // A manifest names its schema, for a reader to know it reads one it
+            // was written for. Another version may mean something else by the
+            // fields below, the least of which would read as nothing failed.
+            if (manifest && manifest.schema_version !== MANIFEST_SCHEMA) {
+              core.setFailed(
+                `Merge blocked: the OCR report's manifest is of schema "${manifest.schema_version || 'none'}", not "${MANIFEST_SCHEMA}". Re-verify what this gate reads of it.`,
+              );
+              return;
+            }
+            // A manifest of that schema lists the files that failed review as
+            // an array, empty or not. Anything else is not that list.
+            const failed = manifest ? manifest.coverage && manifest.coverage.failed : [];
+            if (manifest && !Array.isArray(failed)) {
+              core.setFailed('Merge blocked: the OCR report does not list the files that failed review.');
+              return;
+            }
+            const missed = failed.map((file) => file && file.path).filter(Boolean);
 
             // Only a review that ended as "complete" is taken for a whole one.
             // "skipped" selected no file to review, so there is none it could
