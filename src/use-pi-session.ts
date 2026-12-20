@@ -18,10 +18,15 @@ type State = SessionView & {
 	/** A page of earlier or missing messages is loading. */
 	readonly loading: boolean;
 	/**
-	 * Why the server would not run the last command, until one succeeds. Kept
-	 * apart from the session's own `error`, which the next view sets again.
+	 * Why the server did not do what this page last asked of it over the
+	 * socket: a command it refused, or a frame it could not read. Kept apart
+	 * from the session's own `error`, which the next view sets again, and
+	 * answered only by this page's commands: a page the mirror asks for has
+	 * an id of its own, and its answer says nothing about them.
 	 */
 	readonly commandError: string | null;
+	/** Why the last page load failed, until the next one starts. */
+	readonly loadError: string | null;
 };
 
 const INITIAL_STATE: State = {
@@ -31,6 +36,7 @@ const INITIAL_STATE: State = {
 	models: [],
 	loading: false,
 	commandError: null,
+	loadError: null,
 };
 
 /**
@@ -47,6 +53,9 @@ const INITIAL_STATE: State = {
  */
 export function usePiSession(object: string, query: Record<string, string>) {
 	const [state, setState] = useState<State>(INITIAL_STATE);
+	// Commands on a socket and not yet answered, by id: only their answers
+	// report on a command.
+	const awaiting = useRef(new Set<string>());
 	// Unanswered commands, sent again each time the socket opens.
 	const [outbox] = useState(() => new PiCommandOutbox());
 	// The session as the client has it. Another object starts from a clean
@@ -68,6 +77,8 @@ export function usePiSession(object: string, query: Record<string, string>) {
 		query,
 		onOpen: () => setState((current) => ({ ...current, status: 'open' })),
 		onClose: () => {
+			// What was sent on that socket is not answered any more.
+			awaiting.current.clear();
 			mirror.close();
 			setState((current) => ({ ...current, status: 'closed' }));
 		},
@@ -85,12 +96,15 @@ export function usePiSession(object: string, query: Record<string, string>) {
 					setState((current) => ({ ...current, catalog: message.tools, models: message.models }));
 					return;
 				case 'result':
+				case 'error': {
+					// A page the mirror asked for is answered by id too, and says
+					// nothing about a command: only an answer to one reports on one.
+					if (message.id !== undefined && !awaiting.current.delete(message.id)) return;
 					// A command succeeded: whatever the last one failed on is over.
-					setState((current) => (current.commandError === null ? current : { ...current, commandError: null }));
+					const refused = message.type === 'error' ? message.message : null;
+					setState((current) => (current.commandError === refused ? current : { ...current, commandError: refused }));
 					return;
-				case 'error':
-					setState((current) => ({ ...current, commandError: message.message }));
-					return;
+				}
 				default:
 					return;
 			}
@@ -112,6 +126,8 @@ export function usePiSession(object: string, query: Record<string, string>) {
 	useEffect(() => {
 		if (state.status !== 'open') return;
 		mirror.open((message) => agent.send(JSON.stringify(message)));
+		// What was kept is on a socket now, and its answer will report on it.
+		for (const command of outbox.pending()) awaiting.current.add(command.id);
 		outbox.sendPending((data) => agent.send(data));
 	}, [state.status, agent, mirror, outbox]);
 
@@ -127,6 +143,7 @@ export function usePiSession(object: string, query: Record<string, string>) {
 			if (agent.readyState === WebSocket.OPEN) {
 				try {
 					agent.send(JSON.stringify(command));
+					if (command.id !== undefined) awaiting.current.add(command.id);
 					return;
 				} catch {
 					// Closed in between: handled below as not sent.
@@ -171,16 +188,21 @@ export function usePiSession(object: string, query: Record<string, string>) {
 				if (currentMirror.current === mirror) setState(change);
 			};
 			loads.current.set(mirror, (loads.current.get(mirror) ?? 0) + 1);
-			update((current) => (current.loading ? current : { ...current, loading: true }));
+			// A load that starts is not the one that failed.
+			update((current) => (current.loading && current.loadError === null ? current : { ...current, loading: true, loadError: null }));
 			const settled = () => {
 				const left = (loads.current.get(mirror) ?? 1) - 1;
 				loads.current.set(mirror, left);
 				// Loads can overlap: the last to settle hides `loading`.
 				if (left === 0) update((current) => ({ ...current, loading: false }));
 			};
-			// The server's `error` frame shows a failed load; a dropped socket
-			// shows as the connection status, and the user can try again.
-			loading.then(settled, settled);
+			// A failed load says why: the server's `error` for its page, a socket
+			// that dropped, or an answer that did not come in time.
+			const failed = (error: unknown) => {
+				settled();
+				update((current) => ({ ...current, loadError: error instanceof Error ? error.message : String(error) }));
+			};
+			loading.then(settled, failed);
 		},
 		[mirror],
 	);
