@@ -20,6 +20,12 @@ const REFUSED_TAG = 'pi-refused:';
 const SESSION_QUERY = 'session';
 /** A session id, as `agents/harness/pi` names them. */
 const SESSION_ID = /^[1-9][0-9]{0,15}$/;
+/**
+ * How much of a value that names no session its refusal says. A connection
+ * tag is at most 256 characters, and the runtime refuses a longer one, so
+ * the value is not said whole: it is whatever a request carried.
+ */
+const MAX_SAID_SESSION = 32;
 const WHEN_BUSY: readonly PiWhenBusy[] = ['followUp', 'steer', 'reject'];
 /** The most entries one `entries` request returns. */
 const MAX_PAGE = 100;
@@ -51,6 +57,14 @@ function refusedOf(tags: readonly string[]): string | undefined {
 	return tag?.slice(REFUSED_TAG.length);
 }
 
+/** Why a request's `?session=` names no session, said in as many characters as a tag has room for. */
+function refusal(session: string): string {
+	// JSON-quoted, so that a value's own quotes read as such, and cut, with
+	// that marked: quoted and escaped, it stays well under the tag's limit.
+	const said = session.length > MAX_SAID_SESSION ? `${session.slice(0, MAX_SAID_SESSION)}...` : session;
+	return `Invalid pi session ${JSON.stringify(said)}`;
+}
+
 /**
  * The tags of a connection to `request`: the session it names, or why it
  * names none, for `onConnect` to refuse it by.
@@ -59,11 +73,16 @@ function connectionTags(request: Request): string[] {
 	const session = new URL(request.url).searchParams.get(SESSION_QUERY);
 	if (session === null || session === '') return [sessionTag(ROOT_SESSION)];
 	if (SESSION_ID.test(session)) return [sessionTag(session)];
-	return [`${REFUSED_TAG}Invalid pi session ${JSON.stringify(session)}`];
+	return [`${REFUSED_TAG}${refusal(session)}`];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Whether `value` is a part of a message's content: an object named by its type. */
+function isPart(value: unknown): boolean {
+	return isRecord(value) && typeof value.type === 'string';
 }
 
 function isEntryId(value: unknown): value is EntryId {
@@ -260,7 +279,7 @@ export class PiSessionSockets {
 			send(socket, { type: 'ops', session, ops: call.ops });
 		});
 		inBackground(
-			watch.closed.then((end) => this.#ended(socket, session, watch, end, last, openedAt)),
+			watch.closed.then((end) => this.#ended(socket, session, watch, end, last, openedAt, generation)),
 			'pi session watch did not end cleanly',
 		);
 	}
@@ -273,6 +292,9 @@ export class PiSessionSockets {
 	 * Watches lost one after the other, each as soon as it started, wait
 	 * longer each time, and once the delays run out close the socket instead:
 	 * the client reconnects, backing off, rather than this spinning.
+	 *
+	 * `generation` is the count of the watch that ended: once the socket's
+	 * has moved on, another watch was asked for, and this one stays ended.
 	 */
 	async #ended(
 		socket: WebSocket,
@@ -281,6 +303,7 @@ export class PiSessionSockets {
 		end: WatchEnd,
 		last: ConversationView,
 		openedAt: number,
+		generation: number,
 	): Promise<void> {
 		if (end.kind === 'stopped' || end.kind === 'aborted') return;
 		if (this.#watches.get(socket) !== watch) return;
@@ -299,9 +322,11 @@ export class PiSessionSockets {
 		}
 		const delay = this.#rewatchDelaysMs[Math.min(lost, this.#rewatchDelaysMs.length - 1)];
 		if (delay > 0) await new Promise<void>((resolve) => setTimeout(resolve, delay));
-		// Meanwhile the socket may have closed, this class stopped, or a
-		// client's `watch` given it one.
-		if (this.#closed || socket.readyState !== OPEN || this.#watches.has(socket)) return;
+		// Meanwhile the socket may have closed, this class stopped, or another
+		// watch been asked for, by a client's `watch` or `reattach()`: the
+		// count has moved on from this watch's, before that one has even
+		// opened. Were one asked for here too, it would supersede the client's.
+		if (this.#closed || socket.readyState !== OPEN || this.#generations.get(socket) !== generation) return;
 		await this.#watchOrClose(socket, session, resumeAfter(last));
 	}
 
@@ -383,8 +408,10 @@ export class PiSessionSockets {
 		switch (message.type) {
 			case 'submit': {
 				const { input, whenBusy, operationId } = message;
-				// The input is a message's content: its text, or its parts.
-				if (!(typeof input === 'string' || Array.isArray(input))) {
+				// The input is a message's content: its text, or its parts, each an
+				// object named by its type. What a part of a type pi does not know
+				// comes to is pi's to say.
+				if (typeof input !== 'string' && !(Array.isArray(input) && input.every(isPart))) {
 					throw new Error('Invalid input');
 				}
 				if (whenBusy !== undefined && !isWhenBusy(whenBusy)) {
