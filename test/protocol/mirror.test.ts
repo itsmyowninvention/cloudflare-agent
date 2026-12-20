@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ConversationView } from '@earendil-works/pi-durable';
-import { PiSessionMirror } from '../../src/mirror';
+import { PiSessionMirror, type PiSend } from '../../src/mirror';
 import type { PiClientMessage } from '../../src/protocol';
 
 /**
@@ -45,6 +45,24 @@ describe('the session mirror', () => {
 		await settle();
 		mirror.open(() => {});
 		await expect(loading).rejects.toThrow('Disconnected');
+	});
+
+	it('keeps the pages a socket was asked for when that socket opens again', async () => {
+		const asked: PiClientMessage[] = [];
+		// The same function for as long as it is the same socket, as the hook gives it.
+		const send: PiSend = (message) => void asked.push(message);
+		const mirror = new PiSessionMirror(() => {}, { pageTimeoutMs: 200 });
+		mirror.open(send);
+		mirror.receive({ type: 'view', session: '1', view: viewAfter(5) });
+		const loading = mirror.loadEarlier();
+		await settle();
+		const request = asked.find((message) => message.type === 'entries');
+		if (request?.type !== 'entries') throw new Error('No page was asked for');
+
+		// Opened again on the same socket, the page is still waited for: it is answered by its own answer.
+		mirror.open(send);
+		mirror.receive({ type: 'error', id: request.id, message: 'Invalid limit' });
+		await expect(loading).rejects.toThrow('Invalid limit');
 	});
 
 	it('applies no operation of a closed socket, and takes the next view whole', () => {

@@ -102,23 +102,50 @@ describe('the client command outbox', () => {
 		expect(prompts).toHaveLength(1);
 	});
 
-	it('keeps a command sent while no socket was open, and sends it when one opens', () => {
+	it('keeps a stop sent while no socket was open until a socket has taken it', () => {
 		const outbox = new PiCommandOutbox();
 		const sent: string[] = [];
-		const abort = { type: 'abort', id: 'a1' } as const;
-		outbox.keep(abort);
+		const stop = { type: 'abort', id: 'a1' } as const;
+		outbox.keep(stop);
 
 		// What went out is told, for whoever keeps track of what awaits an answer.
-		expect(outbox.sendPending((data) => sent.push(data))).toEqual([abort]);
-		expect(sent).toEqual([JSON.stringify(abort)]);
-		// Answered, it is not sent again.
-		outbox.receive({ type: 'result', id: 'a1', result: true });
+		expect(outbox.sendPending((data) => sent.push(data))).toEqual([stop]);
+		expect(sent).toEqual([JSON.stringify(stop)]);
+		// Sent once, it is kept no longer: sent again, it would stop whatever run came since.
+		expect(outbox.pending()).toEqual([]);
 		outbox.sendPending((data) => sent.push(data));
 		expect(sent).toHaveLength(1);
-		expect(outbox.pending()).toEqual([]);
 	});
 
-	it('keeps only what may be sent again, as its type says', () => {
+	it('keeps a submit until it is answered, and sends it again until then', () => {
+		const outbox = new PiCommandOutbox();
+		const submit = outbox.submit('hello');
+		outbox.sendPending(() => {});
+		// Its answer lost, it goes out again on the next socket: the harness deduplicates it.
+		expect(outbox.sendPending(() => {})).toEqual([submit]);
+		outbox.receive({ type: 'result', id: submit.id, result: null });
+		expect(outbox.sendPending(() => {})).toEqual([]);
+	});
+
+	it('keeps what did not go out for the next socket', () => {
+		const outbox = new PiCommandOutbox();
+		const stop = { type: 'abort', id: 'a1' } as const;
+		const submit = outbox.submit('hello');
+		outbox.keep(stop);
+
+		// A socket that will not take anything sends nothing, and loses nothing.
+		expect(
+			outbox.sendPending(() => {
+				throw new Error('closed');
+			}),
+		).toEqual([]);
+		expect(outbox.pending()).toEqual([submit, stop]);
+
+		expect(outbox.sendPending(() => {})).toEqual([submit, stop]);
+		expect(outbox.pending()).toEqual([submit]);
+	});
+
+	it('keeps no reset, as its type says', () => {
 		const outbox = new PiCommandOutbox();
 		outbox.keep({ type: 'abort', id: 'a1' });
 		// @ts-expect-error -- a reset is not kept: sent again after its answer was lost, it would wipe the context made since.
