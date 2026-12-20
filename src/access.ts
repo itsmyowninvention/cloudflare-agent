@@ -13,6 +13,9 @@ const TOKEN_QUERY = 'token';
 /** The Worker's endpoint that says whether it accepts a token. */
 const SESSION_PATH = '/api/session';
 
+/** Why the Worker could not say whether it takes the token, in a sentence for the page to show as it is. */
+export class TokenCheckError extends Error {}
+
 /**
  * The token to start with: the one in the URL, else the stored one. A
  * `?token=` in the URL is removed from the address bar whatever it holds: an
@@ -49,9 +52,10 @@ export function socketQuery(token: string): Record<string, string> {
  * request without it is refused with 401 before it reaches an agent.
  *
  * Resolves with the model a new session runs on, as `provider/model`, or with
- * null when the Worker refuses the token. Rejects, with a message for the
- * page to show, when the Worker cannot say: it cannot be reached, it answers
- * with another error, or its answer is not the one this page expects.
+ * null when the Worker refuses the token. Rejects with a `TokenCheckError`,
+ * whose message is for the page to show as it is, when the Worker cannot
+ * say: it cannot be reached, it answers with another error, or its answer is
+ * not the one this page expects.
  */
 export async function verifyToken(token: string): Promise<string | null> {
 	let response: Response;
@@ -60,19 +64,19 @@ export async function verifyToken(token: string): Promise<string | null> {
 			headers: { Authorization: `Bearer ${token}` },
 		});
 	} catch {
-		throw new Error('Could not reach the server. Try again.');
+		throw new TokenCheckError('Could not reach the server. Try again.');
 	}
 	if (response.status === 401) return null;
-	if (!response.ok) throw new Error(`The server answered ${response.status}.`);
+	if (!response.ok) throw new TokenCheckError(`The server answered ${response.status}.`);
 	let body: unknown;
 	try {
 		body = await response.json();
 	} catch {
-		throw new Error('The server answered with a malformed body.');
+		throw new TokenCheckError('The server answered with a malformed body.');
 	}
 	const model = typeof body === 'object' && body !== null ? (body as { model?: unknown }).model : undefined;
 	if (typeof model !== 'string' || model === '') {
-		throw new Error('The server answered without naming a model.');
+		throw new TokenCheckError('The server answered without naming a model.');
 	}
 	return model;
 }

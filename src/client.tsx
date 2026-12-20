@@ -25,7 +25,7 @@ import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, use
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, Ref, RefObject } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Streamdown } from 'streamdown';
-import { clearToken, initialToken, socketQuery, storeToken, verifyToken } from './access';
+import { clearToken, initialToken, socketQuery, storeToken, TokenCheckError, verifyToken } from './access';
 import { randomId } from './id';
 import type { ModelInfo, ToolInfo, TranscriptMessage, TranscriptPart } from './protocol';
 import { loadSessions, renameSession, saveSessions, touchSession, type SessionInfo } from './sessions';
@@ -1053,7 +1053,9 @@ function App() {
 				// lets the user in once the server answers. Only a refused one
 				// is cleared.
 				if (!current) return;
-				setAccess({ state: 'form', error: error instanceof Error ? error.message : 'Could not reach the server. Try again.' });
+				// The token check's own reasons are for the page; anything else is not.
+				const reason = error instanceof TokenCheckError ? error.message : 'Could not reach the server. Try again.';
+				setAccess({ state: 'form', error: reason });
 			}
 		};
 		void check();
