@@ -28,6 +28,8 @@ const RELEASE_KEY = 'test:gate:release';
 const GATE_RUNS_KEY = 'test:gate:runs';
 /** How long a wait with no way out otherwise fails, so that a test hangs no longer than this. */
 const DEADLINE_MS = 20_000;
+/** How long the gate tool holds a prompt. Shorter than `DEADLINE_MS`, so that a gate never released says so before a watch of the run gives up. */
+const GATE_DEADLINE_MS = 15_000;
 
 function textOf(content: Message['content'] | undefined): string {
 	if (content === undefined) return '';
@@ -188,31 +190,29 @@ export class PiHarnessTestObject extends DurableObject<Env> {
 		const transcript = this.#transcript();
 		let sawRun = false;
 		let view = projectView(transcript.merge(watch.value));
+		// Cleared however the wait comes out, or it holds the object up for nothing.
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
 			await new Promise<void>((resolve, reject) => {
-				const timer = setTimeout(() => reject(new Error('The run did not end in time')), DEADLINE_MS);
-				const fail = (error: unknown) => {
-					clearTimeout(timer);
-					reject(error instanceof Error ? error : new Error(String(error)));
-				};
 				watch.start(async (call) => {
 					if (call.kind !== 'value') return;
 					try {
 						view = projectView(transcript.merge(call.value));
 					} catch (error) {
-						fail(error);
+						reject(error instanceof Error ? error : new Error(String(error)));
 						return;
 					}
 					if (view.running) sawRun = true;
-					if (sawRun && !view.running) {
-						clearTimeout(timer);
-						resolve();
-					}
+					if (sawRun && !view.running) resolve();
 				});
+				timer = setTimeout(() => reject(new Error('The run did not end in time')), DEADLINE_MS);
 			});
 		} finally {
-			// Ended however the wait came out, or it would notify for the object's lifetime.
-			await watch.stop();
+			clearTimeout(timer);
+			// Ended however the wait came out, or it would notify for the
+			// object's lifetime. Its failing to end must not hide what ended
+			// the wait.
+			await watch.stop().catch(() => {});
 		}
 		// JSON, so the RPC type stays shallow for the test's type checker.
 		return JSON.stringify(view);
@@ -300,7 +300,7 @@ export class PiHarnessTestObject extends DurableObject<Env> {
 				const runs = ((await storage.get<number>(GATE_RUNS_KEY)) ?? 0) + 1;
 				await storage.put(GATE_RUNS_KEY, runs);
 				api.output(`run ${runs}\n`);
-				const deadline = Date.now() + DEADLINE_MS;
+				const deadline = Date.now() + GATE_DEADLINE_MS;
 				while (!(await storage.get<boolean>(RELEASE_KEY))) {
 					context.abortSignal?.throwIfAborted();
 					// A test that never releases the gate fails here, not by hanging.
