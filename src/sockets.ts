@@ -31,8 +31,8 @@ const WHEN_BUSY: readonly PiWhenBusy[] = ['followUp', 'steer', 'reject'];
 const MAX_PAGE = 100;
 /** `WebSocket.OPEN`; the constant is not defined on every runtime's global. */
 const OPEN = 1;
-/** A close reason is cut to this, as the protocol takes 123 bytes at most. */
-const MAX_REASON = 100;
+/** A close reason is at most this many bytes of UTF-8, as the WebSocket protocol takes no more. */
+const MAX_REASON_BYTES = 123;
 /**
  * How long to wait before watching again after a watch ended on its own, by
  * watches lost in a row. The first is at once, as pi closing once is
@@ -133,6 +133,20 @@ function send(socket: WebSocket, message: PiServerMessage): void {
 /** Run `promise` with no one left to await it, without losing what it fails with. */
 function inBackground(promise: Promise<unknown>, what: string): void {
 	promise.catch((error) => console.error(what, error));
+}
+
+/** `text` as a close reason: whole where it fits, and else cut, on a character's edge, to what the protocol takes. */
+function closeReason(text: string): string {
+	const encoder = new TextEncoder();
+	let bytes = 0;
+	let cut = '';
+	for (const character of text) {
+		bytes += encoder.encode(character).byteLength;
+		// Room is left for the mark of what was cut.
+		if (bytes > MAX_REASON_BYTES - 3) break;
+		cut += character;
+	}
+	return cut === text ? text : `${cut}...`;
 }
 
 /**
@@ -320,7 +334,7 @@ export class PiSessionSockets {
 			this.#close(socket, 1011, "Lost the session's watch");
 			return;
 		}
-		const delay = this.#rewatchDelaysMs[Math.min(lost, this.#rewatchDelaysMs.length - 1)];
+		const delay = this.#rewatchDelaysMs[Math.min(lost - 1, this.#rewatchDelaysMs.length - 1)];
 		if (delay > 0) await new Promise<void>((resolve) => setTimeout(resolve, delay));
 		// Meanwhile the socket may have closed, this class stopped, or another
 		// watch been asked for, by a client's `watch` or `reattach()`: the
@@ -358,12 +372,19 @@ export class PiSessionSockets {
 		this.#close(socket, 1008, reason);
 	}
 
-	/** Close `socket` with `code` and `reason`, unless it already closed. */
+	/**
+	 * Close `socket` with `code` and `reason`, unless it already closed. The
+	 * socket is closed without a reason rather than left open over one.
+	 */
 	#close(socket: WebSocket, code: number, reason: string): void {
 		try {
-			socket.close(code, reason.slice(0, MAX_REASON));
+			socket.close(code, closeReason(reason));
 		} catch {
-			// Already closed.
+			try {
+				socket.close(code);
+			} catch {
+				// Already closed.
+			}
 		}
 	}
 
