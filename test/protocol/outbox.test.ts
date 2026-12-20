@@ -117,6 +117,13 @@ describe('the client command outbox', () => {
 		expect(outbox.pending()).toEqual([]);
 	});
 
+	it('keeps only what may be sent again, as its type says', () => {
+		const outbox = new PiCommandOutbox();
+		outbox.keep({ type: 'abort', id: 'a1' });
+		// @ts-expect-error -- a reset is not kept: sent again after its answer was lost, it would wipe the context made since.
+		outbox.keep({ type: 'reset', id: 'r1' });
+	});
+
 	it('drops the oldest commands past its limit, and every one past its age', () => {
 		const now = Date.now();
 		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
