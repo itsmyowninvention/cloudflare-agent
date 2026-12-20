@@ -575,10 +575,14 @@ const Composer = memo(function Composer({ ref, connected, running, onSubmit, onA
 	const [prompt, setPrompt] = useState('');
 	useImperativeHandle(ref, () => ({ setPrompt }), []);
 
-	/** Send the draft, or nothing when it is blank. */
+	/**
+	 * Send the draft, or nothing when it is blank or no socket is open: the
+	 * draft stays for when one is, as the composer is not where a prompt is
+	 * dropped.
+	 */
 	const submit = (whenBusy: 'followUp' | 'steer' = 'followUp') => {
 		const text = prompt.trim();
-		if (!text) return;
+		if (!text || !connected) return;
 		setPrompt('');
 		onSubmit(text, whenBusy);
 	};
@@ -623,7 +627,7 @@ const Composer = memo(function Composer({ ref, connected, running, onSubmit, onA
 								variant="secondary"
 								size="sm"
 								aria-label="Steer"
-								disabled={prompt.trim() === ''}
+								disabled={!connected || prompt.trim() === ''}
 								onClick={() => submit('steer')}
 							>
 								Steer
@@ -697,6 +701,7 @@ function Chat({
 		model,
 		error,
 		commandError,
+		loadError,
 		submit: submitPrompt,
 		abort,
 		setModel,
@@ -768,12 +773,11 @@ function Chat({
 	/** Send `text`: idle, it starts a run; during one, it queues a follow-up or steers. */
 	const send = useCallback(
 		(text: string, whenBusy: 'followUp' | 'steer') => {
-			if (!connected) return;
 			// Sending a message always brings the conversation back to the bottom.
 			following.current = true;
 			submitPrompt(text, whenBusy);
 		},
-		[connected, submitPrompt],
+		[submitPrompt],
 	);
 
 	/** Show another session, or the same one: which only closes the menu. */
@@ -932,6 +936,12 @@ function Chat({
 						{commandError ? (
 							<div role="alert" className="rounded-xl bg-kumo-danger/10 px-4 py-3 text-sm text-kumo-danger">
 								{commandError}
+							</div>
+						) : null}
+
+						{loadError ? (
+							<div role="alert" className="rounded-xl bg-kumo-danger/10 px-4 py-3 text-sm text-kumo-danger">
+								Could not load the messages: {loadError}
 							</div>
 						) : null}
 
