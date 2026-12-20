@@ -108,7 +108,8 @@ describe('the client command outbox', () => {
 		const abort = { type: 'abort', id: 'a1' } as const;
 		outbox.keep(abort);
 
-		outbox.sendPending((data) => sent.push(data));
+		// What went out is told, for whoever keeps track of what awaits an answer.
+		expect(outbox.sendPending((data) => sent.push(data))).toEqual([abort]);
 		expect(sent).toEqual([JSON.stringify(abort)]);
 		// Answered, it is not sent again.
 		outbox.receive({ type: 'result', id: 'a1', result: true });

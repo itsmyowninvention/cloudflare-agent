@@ -64,8 +64,9 @@ export class PiCommandOutbox {
 	}
 
 	/**
-	 * Keep a command that could not be sent, as no socket was open, until it
-	 * is answered: it goes out with the pending ones when a socket opens.
+	 * Keep `command` until it is answered. One that could not be sent, as no
+	 * socket was open, goes out with the pending ones when a socket opens;
+	 * one that was sent goes out again then, if its answer was lost.
 	 */
 	keep(command: PiOutboxCommand): void {
 		this.#pending.set(command.id, { command, at: Date.now() });
@@ -78,9 +79,11 @@ export class PiCommandOutbox {
 		return [...this.#pending.values()].map((entry) => entry.command);
 	}
 
-	/** Send every unanswered command again, as the socket opens. */
-	sendPending(send: (data: string) => void): void {
-		for (const command of this.pending()) send(JSON.stringify(command));
+	/** Send every unanswered command again, as the socket opens: those sent, oldest first. */
+	sendPending(send: (data: string) => void): PiOutboxCommand[] {
+		const commands = this.pending();
+		for (const command of commands) send(JSON.stringify(command));
+		return commands;
 	}
 
 	/** Forget every unanswered command. */
