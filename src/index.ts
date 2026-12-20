@@ -38,14 +38,18 @@ function createAgentModels(env: Env): MutableModels {
 const encoder = new TextEncoder();
 
 /**
- * Whether `presented` is the secret `token`, in time that does not depend on
- * the token's bytes: each is hashed first, which also brings them to the one
- * length the comparison takes.
+ * Whether `presented` is the secret `token`, in a comparison whose time
+ * depends on nothing of the secret but its length: it is one pass over the
+ * secret's bytes, whatever was presented.
  */
-async function secretMatches(presented: string, token: string): Promise<boolean> {
-	const digest = (text: string) => crypto.subtle.digest('SHA-256', encoder.encode(text));
-	const [given, wanted] = await Promise.all([digest(presented), digest(token)]);
-	return crypto.subtle.timingSafeEqual(given, wanted);
+function secretMatches(presented: string, token: string): boolean {
+	const given = encoder.encode(presented);
+	const wanted = encoder.encode(token);
+	const sameLength = given.byteLength === wanted.byteLength;
+	// Of another length, the secret is compared with itself, so that a wrong
+	// length takes no less time than a wrong byte.
+	const equal = crypto.subtle.timingSafeEqual(sameLength ? given : wanted, wanted);
+	return sameLength && equal;
 }
 
 /**
@@ -58,12 +62,12 @@ async function secretMatches(presented: string, token: string): Promise<boolean>
  * one would be carried by any request with an empty token of its own.
  * https://developers.cloudflare.com/agents/runtime/routing/authentication/
  */
-async function checkAgentToken(request: Request, token: string): Promise<Response | undefined> {
+function checkAgentToken(request: Request, token: string): Response | undefined {
 	const authorization = request.headers.get('Authorization');
 	const presented = authorization?.startsWith('Bearer ')
 		? authorization.slice('Bearer '.length)
 		: new URL(request.url).searchParams.get('token');
-	if (presented === null || token === '' || !(await secretMatches(presented, token))) {
+	if (presented === null || token === '' || !secretMatches(presented, token)) {
 		return new Response('Unauthorized', { status: 401 });
 	}
 	return undefined;
@@ -142,10 +146,10 @@ export class Assistant extends DurableObject<Env> {
 			prompt = (await request.text()).trim();
 		} catch {
 			// The body did not arrive whole, as when the caller went away.
-			return new Response('Could not read the prompt', { status: 400 });
+			return Response.json({ error: 'Could not read the prompt' }, { status: 400 });
 		}
 		if (prompt === '') {
-			return new Response('Prompt is empty', { status: 400 });
+			return Response.json({ error: 'Prompt is empty' }, { status: 400 });
 		}
 		try {
 			const { status, text } = await this.harness.prompt(prompt);
@@ -165,21 +169,28 @@ export class Assistant extends DurableObject<Env> {
 	 * the provider it names.
 	 */
 	async #followAvailableModels(): Promise<void> {
-		// Each session is checked on its own: none waits for another.
+		// Each session is checked on its own, and none waits for another. What
+		// comes of one is not the others': this is a correction on the side,
+		// and a session that cannot be read, or whose model cannot be set, is
+		// logged and left.
 		await Promise.all(
 			(await this.harness.sessions.list()).map(async ({ id }) => {
-				const session = this.harness.session(id);
-				const watch = await session.watch();
-				let named: AgentState['model'] | undefined;
 				try {
-					named = (watch.value.docs['pi.agent'] as AgentState | undefined)?.model;
-				} finally {
-					// Ended whatever reading the session comes to, or it would notify
-					// for as long as this object lives.
-					await watch.stop();
-				}
-				if (named !== undefined && this.models.getModel(named.provider, named.modelId) === undefined) {
-					await session.setModel(DEFAULT_MODEL);
+					const session = this.harness.session(id);
+					const watch = await session.watch();
+					let named: AgentState['model'] | undefined;
+					try {
+						named = (watch.value.docs['pi.agent'] as AgentState | undefined)?.model;
+					} finally {
+						// Ended whatever reading the session comes to, or it would notify
+						// for as long as this object lives.
+						await watch.stop();
+					}
+					if (named !== undefined && this.models.getModel(named.provider, named.modelId) === undefined) {
+						await session.setModel(DEFAULT_MODEL);
+					}
+				} catch (error) {
+					console.error(`Session ${id} was not pointed at an available model`, error);
 				}
 			}),
 		);
@@ -193,7 +204,7 @@ export default {
 		if (new URL(request.url).pathname === '/api/session') {
 			// A fresh session id for the page to open its WebSocket against, and the
 			// model it will run on. The page also uses it to check its token.
-			const refused = await check(request);
+			const refused = check(request);
 			return refused ?? Response.json({ session: crypto.randomUUID(), model: DEFAULT_MODEL_NAME });
 		}
 		return (
