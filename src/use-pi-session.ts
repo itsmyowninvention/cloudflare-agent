@@ -3,7 +3,7 @@ import { useAgent } from 'agents/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { randomId } from './id';
 import { PiSessionMirror } from './mirror';
-import { PiCommandOutbox } from './outbox';
+import { PiCommandOutbox, isRepeatable } from './outbox';
 import { EMPTY_VIEW } from './view';
 import type { ClientMessage, ModelInfo, ServerMessage, SessionView, ToolInfo } from './protocol';
 
@@ -117,9 +117,10 @@ export function usePiSession(object: string, query: Record<string, string>) {
 
 	/**
 	 * Send `command`. With no socket open, or one that closed as it took the
-	 * command, the command is kept for the next, as its answer can find it by
-	 * its `id`: nothing the user asked for is dropped because the socket
-	 * dropped.
+	 * command, what may be sent again is kept for the next, as its answer can
+	 * find it by its `id`: a submit, a stop, or a model switch is not dropped
+	 * because the socket dropped. A reset may not be sent again, so it is
+	 * said to have failed instead.
 	 */
 	const send = useCallback(
 		(command: ClientMessage) => {
@@ -128,12 +129,16 @@ export function usePiSession(object: string, query: Record<string, string>) {
 					agent.send(JSON.stringify(command));
 					return;
 				} catch {
-					// Closed in between: kept below, for the next socket.
+					// Closed in between: handled below as not sent.
 				}
 			}
 			const { id } = command;
-			// An `entries` page is the mirror's to ask for, and never comes by here.
-			if (id !== undefined && command.type !== 'entries') outbox.keep({ ...command, id });
+			if (id !== undefined && isRepeatable(command)) {
+				outbox.keep({ ...command, id });
+				return;
+			}
+			// Sent again after its answer was lost, a reset would wipe the context made since.
+			setState((current) => ({ ...current, commandError: `Not connected: the ${command.type} was not sent.` }));
 		},
 		[agent, outbox],
 	);
