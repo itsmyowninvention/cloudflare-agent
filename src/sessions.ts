@@ -44,7 +44,8 @@ export function loadSessions(): SessionInfo[] {
 		for (const item of stored) {
 			if (typeof item !== 'object' || item === null) continue;
 			const { id, title, updatedAt } = item as Record<string, unknown>;
-			if (typeof id === 'string' && typeof title === 'string' && typeof updatedAt === 'number') {
+			// A time is a finite number: JSON reads `1e999` as infinity, which orders nowhere.
+			if (typeof id === 'string' && typeof title === 'string' && typeof updatedAt === 'number' && Number.isFinite(updatedAt)) {
 				sessions.push({ id, title, updatedAt });
 			}
 		}
