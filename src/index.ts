@@ -69,6 +69,19 @@ async function checkAgentToken(request: Request, token: string): Promise<Respons
 	return undefined;
 }
 
+/**
+ * What `work` answers, or 500 with `failure` when it throws. The agent, not
+ * the caller, is what failed, and why is logged: it may name the provider.
+ */
+async function orFailed(failure: string, work: () => Promise<Response>): Promise<Response> {
+	try {
+		return await work();
+	} catch (error) {
+		console.error(failure, error);
+		return Response.json({ error: failure }, { status: 500 });
+	}
+}
+
 export class Assistant extends DurableObject<Env> {
 	// Pi's tools and prompt sections. Create one per object.
 	readonly registry = createRegistry();
@@ -115,18 +128,26 @@ export class Assistant extends DurableObject<Env> {
 	// Plain HTTP, for scripts: a POST sends a prompt and waits for the answer, a DELETE
 	// starts a new context, and anything else returns the transcript.
 	async onRequest(request: Request): Promise<Response> {
-		try {
-			if (request.method === 'DELETE') {
+		if (request.method === 'DELETE') {
+			return orFailed('The agent did not start a new context', async () => {
 				await this.harness.session().reset();
 				return new Response(null, { status: 204 });
-			}
-			if (request.method !== 'POST') {
-				return Response.json(await this.harness.messages());
-			}
-			const prompt = (await request.text()).trim();
-			if (prompt === '') {
-				return new Response('Prompt is empty', { status: 400 });
-			}
+			});
+		}
+		if (request.method !== 'POST') {
+			return orFailed('The agent did not give its transcript', async () => Response.json(await this.harness.messages()));
+		}
+		let prompt: string;
+		try {
+			prompt = (await request.text()).trim();
+		} catch {
+			// The body did not arrive whole, as when the caller went away.
+			return new Response('Could not read the prompt', { status: 400 });
+		}
+		if (prompt === '') {
+			return new Response('Prompt is empty', { status: 400 });
+		}
+		try {
 			const { status, text } = await this.harness.prompt(prompt);
 			return Response.json({ status, text });
 		} catch (error) {
