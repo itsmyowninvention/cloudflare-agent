@@ -345,6 +345,34 @@ describe('the session WebSocket protocol', () => {
 		expect(frames.filter((frame) => frame.type === 'error')).toEqual([{ type: 'error', message: 'Invalid pi session "not-an-id"' }]);
 	});
 
+	it('refuses a connection with a session value too long for a tag, and says as much of it as fits', async () => {
+		// A connection tag is at most 256 characters, and the runtime refuses a
+		// longer one: the refusal cannot say such a value whole.
+		const value = 'x'.repeat(2000);
+		const socket = await connect(crypto.randomUUID(), `?session=${value}`);
+		const frames: PiServerMessage[] = [];
+		socket.addEventListener('message', (event) => {
+			if (typeof event.data === 'string') frames.push(JSON.parse(event.data) as PiServerMessage);
+		});
+
+		expect(await closed(socket)).toBe(1008);
+		const refusal = frames.find((frame) => frame.type === 'error');
+		expect(refusal).toEqual({ type: 'error', message: `Invalid pi session "${'x'.repeat(32)}..."` });
+	});
+
+	it("takes a prompt in parts, as a message's content may come", async () => {
+		const name = crypto.randomUUID();
+		const socket = await connect(name);
+		const client = follow(socket);
+		await client.until(() => client.views() > 0);
+
+		socket.send(JSON.stringify({ type: 'submit', id: 'p1', input: [{ type: 'text', text: 'echo in parts' }] }));
+		await client.until(() => client.frames.some((frame) => frame.type === 'result' && frame.id === 'p1'));
+		await client.until(() => !client.view().running);
+		expect(textOf(client.view().messages.at(-1)!)).toBe('echo: echo in parts');
+		socket.close();
+	});
+
 	it('answers a frame that is no command with an error, and serves on', async () => {
 		const name = crypto.randomUUID();
 		const socket = await connect(name);
@@ -375,6 +403,9 @@ describe('the session WebSocket protocol', () => {
 			[{ type: 'model', id: 'a' }, 'Invalid model'],
 			[{ type: 'model', id: 'b', model: { provider: 'faux' } }, 'Invalid model'],
 			[{ type: 'submit', id: 'c', input: null }, 'Invalid input'],
+			[{ type: 'submit', id: 'g', input: ['text'] }, 'Invalid input'],
+			[{ type: 'submit', id: 'h', input: [{ type: 'text', text: 'fine' }, 5] }, 'Invalid input'],
+			[{ type: 'submit', id: 'i', input: [{ text: 'no type' }] }, 'Invalid input'],
 			[{ type: 'submit', id: 'd', input: 'echo', whenBusy: 'later' }, 'Invalid whenBusy'],
 			[{ type: 'submit', id: 'e', input: 'echo', operationId: '' }, 'Invalid operationId'],
 			[{ type: 'reset', id: 'f', handoff: 5 }, 'Invalid handoff'],
@@ -415,6 +446,8 @@ describe('the session WebSocket protocol', () => {
 
 /** Let what is queued in microtasks run. */
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+/** Wait as long as `ms`. */
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
  * A harness whose watches open when the test says so, which puts the
@@ -563,6 +596,39 @@ describe('the session sockets over a scripted harness', () => {
 		expect(test.frames.filter((frame) => frame.type === 'view')).toHaveLength(4);
 		expect(test.opening).toHaveLength(0);
 		expect(test.closed).toEqual([[1011, "Lost the session's watch"]]);
+	});
+
+	it('leaves the socket to a watch the client asks for while it waits to watch again', async () => {
+		// Every watch again waits, so that the client's request lands in the wait.
+		const test = scriptedSockets([500, 500, 500]);
+		const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const first = scriptedWatch();
+			const done = test.watch();
+			test.openWith(0, first.watch);
+			await done;
+			first.end();
+			await settle();
+
+			// The client asks to watch, with the window its transcript ends at, while
+			// the ended watch's turn to be asked for again has not come.
+			test.watch();
+			expect(test.opening).toHaveLength(1);
+			await sleep(700);
+			// No watch was asked for beyond the client's, which would have superseded it.
+			expect(test.opening).toHaveLength(1);
+
+			const clients = scriptedWatch();
+			test.openWith(0, clients.watch);
+			await settle();
+			expect(test.frames.filter((frame) => frame.type === 'view')).toHaveLength(2);
+			clients.change();
+			expect(test.frames.filter((frame) => frame.type === 'ops')).toHaveLength(1);
+			expect(test.opening).toHaveLength(0);
+			expect(test.closed).toEqual([]);
+		} finally {
+			warned.mockRestore();
+		}
 	});
 
 	it('watches again at once when a watch ends once, and counts afresh after a watch that lasted', async () => {
