@@ -127,35 +127,34 @@ export function usePiSession(object: string, query: Record<string, string>) {
 		if (state.status !== 'open') return;
 		mirror.open((message) => agent.send(JSON.stringify(message)));
 		// What was kept is on a socket now, and its answer will report on it.
-		for (const command of outbox.pending()) awaiting.current.add(command.id);
-		outbox.sendPending((data) => agent.send(data));
+		for (const command of outbox.sendPending((data) => agent.send(data))) awaiting.current.add(command.id);
 	}, [state.status, agent, mirror, outbox]);
 
 	/**
-	 * Send `command`. With no socket open, or one that closed as it took the
-	 * command, what may be sent again is kept for the next, as its answer can
-	 * find it by its `id`: a submit, a stop, or a model switch is not dropped
-	 * because the socket dropped. A reset may not be sent again, so it is
-	 * said to have failed instead.
+	 * Send `command`. What may be sent again is kept until it is answered, as
+	 * its answer can find it by its `id`: a submit, a stop, or a model switch
+	 * is not dropped because the socket dropped, be it before it was sent or
+	 * after, before its answer came. A reset may not be sent again, so one
+	 * that could not be sent is said to have failed instead.
 	 */
 	const send = useCallback(
 		(command: ClientMessage) => {
+			const { id } = command;
+			const repeatable = id !== undefined && isRepeatable(command);
+			if (repeatable) outbox.keep({ ...command, id });
 			if (agent.readyState === WebSocket.OPEN) {
 				try {
 					agent.send(JSON.stringify(command));
-					if (command.id !== undefined) awaiting.current.add(command.id);
-					return;
+					if (id !== undefined) awaiting.current.add(id);
 				} catch {
-					// Closed in between: handled below as not sent.
+					// Closed in between: what may be sent again is kept, for the next socket.
 				}
-			}
-			const { id } = command;
-			if (id !== undefined && isRepeatable(command)) {
-				outbox.keep({ ...command, id });
 				return;
 			}
 			// Sent again after its answer was lost, a reset would wipe the context made since.
-			setState((current) => ({ ...current, commandError: `Not connected: the ${command.type} was not sent.` }));
+			if (!repeatable) {
+				setState((current) => ({ ...current, commandError: `Not connected: the ${command.type} was not sent.` }));
+			}
 		},
 		[agent, outbox],
 	);
