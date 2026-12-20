@@ -360,6 +360,20 @@ describe('the session WebSocket protocol', () => {
 		expect(refusal).toEqual({ type: 'error', message: `Invalid pi session "${'x'.repeat(32)}..."` });
 	});
 
+	it('closes a refused connection with a reason the protocol has room for, whatever the session value', async () => {
+		// A close reason is at most 123 bytes of UTF-8, and each of these
+		// characters is three of them.
+		const socket = await connect(crypto.randomUUID(), `?session=${'中'.repeat(60)}`);
+		const ended = new Promise<{ code: number; reason: string }>((resolve) =>
+			socket.addEventListener('close', (event) => resolve({ code: event.code, reason: event.reason })),
+		);
+
+		const end = await ended;
+		expect(end.code).toBe(1008);
+		expect(end.reason).toBe(`Invalid pi session "${'中'.repeat(32)}..."`);
+		expect(new TextEncoder().encode(end.reason).byteLength).toBeLessThanOrEqual(123);
+	});
+
 	it("takes a prompt in parts, as a message's content may come", async () => {
 		const name = crypto.randomUUID();
 		const socket = await connect(name);
@@ -631,23 +645,33 @@ describe('the session sockets over a scripted harness', () => {
 		}
 	});
 
-	it('watches again at once when a watch ends once, and counts afresh after a watch that lasted', async () => {
-		const test = scriptedSockets([0, 0, 0]);
+	it('watches again at once after a watch ends once, and after the first wait the time after', async () => {
+		const test = scriptedSockets([0, 600, 600, 600]);
 		const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const first = scriptedWatch();
+			const done = test.watch();
+			test.openWith(0, first.watch);
+			await done;
 
-		const first = scriptedWatch();
-		const done = test.watch();
-		test.openWith(0, first.watch);
-		await done;
-		first.end();
-		await settle();
-		// Asked for again, with nothing left to wait for.
-		expect(test.opening).toHaveLength(1);
-		const second = scriptedWatch();
-		test.openWith(0, second.watch);
-		await settle();
-		expect(test.closed).toEqual([]);
+			// Lost once: watched again at once, whatever the later waits are.
+			first.end();
+			await settle();
+			expect(test.opening).toHaveLength(1);
+			const second = scriptedWatch();
+			test.openWith(0, second.watch);
+			await settle();
 
-		warned.mockRestore();
+			// Lost twice in a row: watched again after the first wait, and not before.
+			second.end();
+			await settle();
+			await sleep(300);
+			expect(test.opening).toHaveLength(0);
+			await sleep(500);
+			expect(test.opening).toHaveLength(1);
+			expect(test.closed).toEqual([]);
+		} finally {
+			warned.mockRestore();
+		}
 	});
 });
