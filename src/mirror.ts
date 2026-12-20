@@ -63,11 +63,15 @@ export class PiSessionMirror {
 	/**
 	 * A socket opened: ask to watch the session, after the newest entry the
 	 * transcript has, so a reconnect gets only what it missed.
+	 *
+	 * `send` is the socket's own, the same function for as long as it is the
+	 * same socket: a page still loading is dropped when it is not the one
+	 * the page was asked of, and kept when the same socket opens again.
 	 */
 	open(send: PiSend): void {
 		// Pages still loading were asked of another socket, which would answer
 		// them, if at all: they have to be asked again.
-		this.#rejectPages();
+		if (this.#send !== send) this.#rejectPages();
 		this.#send = send;
 		const from = this.#transcript.resume?.from;
 		send({ type: 'watch', ...(from === undefined ? {} : { from }) });

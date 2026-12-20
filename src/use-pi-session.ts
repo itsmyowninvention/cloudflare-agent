@@ -3,7 +3,7 @@ import { useAgent } from 'agents/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { randomId } from './id';
 import { PiSessionMirror } from './mirror';
-import { PiCommandOutbox, isRepeatable } from './outbox';
+import { PiCommandOutbox, isSentOnce } from './outbox';
 import { EMPTY_VIEW } from './view';
 import type { ClientMessage, ModelInfo, ServerMessage, SessionView, ToolInfo } from './protocol';
 
@@ -123,36 +123,40 @@ export function usePiSession(object: string, query: Record<string, string>) {
 		return () => mirror.close();
 	}, [mirror]);
 
+	/** The socket's send: the same function for as long as it is the same socket, which tells the mirror whether a page was asked of another one. */
+	const sendToSocket = useCallback((message: ClientMessage) => agent.send(JSON.stringify(message)), [agent]);
+
 	useEffect(() => {
 		if (state.status !== 'open') return;
-		mirror.open((message) => agent.send(JSON.stringify(message)));
+		mirror.open(sendToSocket);
 		// What was kept is on a socket now, and its answer will report on it.
 		for (const command of outbox.sendPending((data) => agent.send(data))) awaiting.current.add(command.id);
-	}, [state.status, agent, mirror, outbox]);
+	}, [state.status, sendToSocket, mirror, outbox]);
 
 	/**
-	 * Send `command`. What may be sent again is kept until it is answered, as
-	 * its answer can find it by its `id`: a submit, a stop, or a model switch
-	 * is not dropped because the socket dropped, be it before it was sent or
-	 * after, before its answer came. A reset may not be sent again, so one
-	 * that could not be sent is said to have failed instead.
+	 * Send `command`, by its `id` for its answer to name. What could not be
+	 * sent, as no socket was open, is not dropped: a submit and a stop or a
+	 * model switch are kept for the next socket, the submit until it is
+	 * answered, as it may be sent again, and the other only until it is sent.
+	 * A reset is kept by no one, as sent again it would wipe the context made
+	 * since: one that could not be sent is said to have failed.
 	 */
 	const send = useCallback(
 		(command: ClientMessage) => {
 			const { id } = command;
-			const repeatable = id !== undefined && isRepeatable(command);
-			if (repeatable) outbox.keep({ ...command, id });
 			if (agent.readyState === WebSocket.OPEN) {
 				try {
 					agent.send(JSON.stringify(command));
 					if (id !== undefined) awaiting.current.add(id);
+					return;
 				} catch {
-					// Closed in between: what may be sent again is kept, for the next socket.
+					// Closed in between: not sent, as with no socket open.
 				}
-				return;
 			}
-			// Sent again after its answer was lost, a reset would wipe the context made since.
-			if (!repeatable) {
+			if (id !== undefined && isSentOnce(command)) {
+				outbox.keep({ ...command, id });
+			} else if (command.type !== 'submit') {
+				// A submit was kept when it was made, until it is answered.
 				setState((current) => ({ ...current, commandError: `Not connected: the ${command.type} was not sent.` }));
 			}
 		},
@@ -176,8 +180,9 @@ export function usePiSession(object: string, query: Record<string, string>) {
 	/** Change the session's model. Its next request goes to the new one. */
 	const setModel = useCallback((model: ModelInfo) => send({ type: 'model', id: randomId(), model }), [send]);
 
-	// Page loads in flight, by mirror: `loading` shows until the last of them settles.
-	const loads = useRef(new WeakMap<PiSessionMirror, number>());
+	// The page loads of each mirror: how many are in flight, and which was
+	// asked for last.
+	const loads = useRef(new WeakMap<PiSessionMirror, { inFlight: number; latest: number }>());
 
 	/** Run one page load of this object's mirror, showing `loading` meanwhile. */
 	const load = useCallback(
@@ -186,19 +191,24 @@ export function usePiSession(object: string, query: Record<string, string>) {
 				// Another object's state took this one's place.
 				if (currentMirror.current === mirror) setState(change);
 			};
-			loads.current.set(mirror, (loads.current.get(mirror) ?? 0) + 1);
+			const loadsOf = () => loads.current.get(mirror) ?? { inFlight: 0, latest: 0 };
+			const ticket = loadsOf().latest + 1;
+			loads.current.set(mirror, { inFlight: loadsOf().inFlight + 1, latest: ticket });
 			// A load that starts is not the one that failed.
 			update((current) => (current.loading && current.loadError === null ? current : { ...current, loading: true, loadError: null }));
 			const settled = () => {
-				const left = (loads.current.get(mirror) ?? 1) - 1;
-				loads.current.set(mirror, left);
+				const { inFlight } = loadsOf();
+				loads.current.set(mirror, { ...loadsOf(), inFlight: inFlight - 1 });
 				// Loads can overlap: the last to settle hides `loading`.
-				if (left === 0) update((current) => ({ ...current, loading: false }));
+				if (inFlight === 1) update((current) => ({ ...current, loading: false }));
 			};
 			// A failed load says why: the server's `error` for its page, a socket
-			// that dropped, or an answer that did not come in time.
+			// that dropped, or an answer that did not come in time. Only the load
+			// asked for last says it: one it was overtaken by is over, and its
+			// failure is not the page's.
 			const failed = (error: unknown) => {
 				settled();
+				if (loadsOf().latest !== ticket) return;
 				update((current) => ({ ...current, loadError: error instanceof Error ? error.message : String(error) }));
 			};
 			loading.then(settled, failed);

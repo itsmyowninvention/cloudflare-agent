@@ -4,20 +4,22 @@ import { randomId } from './id';
 import type { PiClientMessage, PiServerMessage } from './protocol';
 
 /**
- * A command the outbox keeps until it is answered: one that carries an
- * `id`, for its answer to name, and that may be sent again. A `submit` is
- * deduplicated by its operation id, and an `abort` or a `model` change
- * nothing the second time. A `reset` is neither: sent again after its
- * answer was lost, it would wipe the context made since. An `entries` page
- * is the mirror's to keep track of.
+ * A command the outbox keeps for a socket: one that carries an `id`, for its
+ * answer to name. A `reset` is not kept, as it must not run twice, nor an
+ * `entries` page, which is the mirror's to keep track of.
  */
 export type PiOutboxCommand = Extract<PiClientMessage, { type: 'submit' | 'abort' | 'model' }> & {
 	readonly id: string;
 };
 
-/** Whether `message` is a command the outbox keeps: one that may be sent again. */
-export function isRepeatable(message: PiClientMessage): message is PiOutboxCommand {
-	return message.type === 'submit' || message.type === 'abort' || message.type === 'model';
+/** A stop or a model switch: sent once, and kept only until it has been. */
+export type PiOutboxOnce = Extract<PiClientMessage, { type: 'abort' | 'model' }> & {
+	readonly id: string;
+};
+
+/** Whether `message` is a stop or a model switch. */
+export function isSentOnce(message: PiClientMessage): message is PiOutboxOnce {
+	return message.type === 'abort' || message.type === 'model';
 }
 
 /** A submit as the outbox sends it: always named, by id and operation id. */
@@ -30,24 +32,34 @@ export type PiOutboxSubmit = Extract<PiClientMessage, { type: 'submit' }> & {
 const LIMIT = 50;
 const MAX_AGE_MS = 60 * 60 * 1000;
 
+type Kept = {
+	readonly command: PiOutboxCommand;
+	readonly at: number;
+	/** Whether it is kept until answered, or only until it has been sent. */
+	readonly until: 'answered' | 'sent';
+};
+
 /**
- * The client's commands no socket has answered, in memory.
+ * The client's commands waiting on a socket, in memory.
  *
  * A connection can drop after the server admitted a prompt but before the
- * client read its result. Each submit carries an `operationId` equal to its
+ * client read its result. A submit carries an `operationId` equal to its
  * message id, which the harness deduplicates on, so sending it again returns
  * the same operation (`accepted: false`) instead of running the prompt
- * twice. The client keeps a submit here until a `result` or `error` with its
- * id arrives, and sends every pending one again when the socket opens.
+ * twice. A submit is kept here until a `result` or `error` with its id
+ * arrives, and goes out on every socket that opens until then.
  *
- * A `submit`, an `abort`, or a `model` sent while no socket is open is
- * kept here for the same next open. Only so many are kept, and only for so
- * long: one that is never answered, as after a failure that lost its
- * answer, is dropped eventually rather than sent again on every reconnect.
+ * A stop or a model switch that could not be sent, as no socket was open,
+ * is kept only until it has been sent once. Sent again after its answer was
+ * lost, it would act on whatever the session came to since: a stop would
+ * stop the next run. Whether it took is what the view shows.
+ *
+ * Only so many commands are kept, and only for so long: one that is never
+ * answered is dropped eventually rather than sent again on every reconnect.
  */
 export class PiCommandOutbox {
-	/** Unanswered commands by id, oldest first. */
-	readonly #pending = new Map<string, { readonly command: PiOutboxCommand; readonly at: number }>();
+	/** What is kept, by id, oldest first. */
+	readonly #pending = new Map<string, Kept>();
 
 	/** A new submit, kept until it is answered. */
 	submit(input: UserInput, whenBusy?: PiWhenBusy): PiOutboxSubmit {
@@ -59,34 +71,45 @@ export class PiCommandOutbox {
 			input,
 			...(whenBusy === undefined ? {} : { whenBusy }),
 		};
-		this.keep(command);
+		this.#keep(command, 'answered');
 		return command;
 	}
 
 	/**
-	 * Keep `command` until it is answered. One that could not be sent, as no
-	 * socket was open, goes out with the pending ones when a socket opens;
-	 * one that was sent goes out again then, if its answer was lost.
+	 * Keep a stop or a model switch that could not be sent, as no socket was
+	 * open, until a socket has taken it: it goes out with the rest when one
+	 * opens, and is kept no longer.
 	 */
-	keep(command: PiOutboxCommand): void {
-		this.#pending.set(command.id, { command, at: Date.now() });
-		this.#prune();
+	keep(command: PiOutboxOnce): void {
+		this.#keep(command, 'sent');
 	}
 
-	/** Unanswered commands, oldest first. */
+	/** What is kept, oldest first. */
 	pending(): PiOutboxCommand[] {
-		this.#prune();
-		return [...this.#pending.values()].map((entry) => entry.command);
+		return this.#kept().map((entry) => entry.command);
 	}
 
-	/** Send every unanswered command again, as the socket opens: those sent, oldest first. */
+	/**
+	 * Send everything kept, as the socket opens: what went out, oldest first.
+	 * A stop or a model switch is kept no longer once it has gone out. What
+	 * did not go out stays for the next socket.
+	 */
 	sendPending(send: (data: string) => void): PiOutboxCommand[] {
-		const commands = this.pending();
-		for (const command of commands) send(JSON.stringify(command));
-		return commands;
+		const sent: PiOutboxCommand[] = [];
+		for (const entry of this.#kept()) {
+			try {
+				send(JSON.stringify(entry.command));
+			} catch {
+				// Not sent: it stays.
+				continue;
+			}
+			sent.push(entry.command);
+			if (entry.until === 'sent') this.#pending.delete(entry.command.id);
+		}
+		return sent;
 	}
 
-	/** Forget every unanswered command. */
+	/** Forget everything kept. */
 	clear(): void {
 		this.#pending.clear();
 	}
@@ -97,12 +120,21 @@ export class PiCommandOutbox {
 		if (message.id !== undefined) this.#pending.delete(message.id);
 	}
 
-	/** Drop the commands past `LIMIT` or `MAX_AGE_MS`, oldest first. */
-	#prune(): void {
+	#keep(command: PiOutboxCommand, until: Kept['until']): void {
+		// Set anew, so that what is kept again waits in the order of when it
+		// was kept last.
+		this.#pending.delete(command.id);
+		this.#pending.set(command.id, { command, at: Date.now(), until });
+		this.#kept();
+	}
+
+	/** What is kept, oldest first, once what is past `LIMIT` or `MAX_AGE_MS` is dropped. */
+	#kept(): Kept[] {
 		const now = Date.now();
 		for (const [id, entry] of this.#pending) {
 			if (this.#pending.size <= LIMIT && now - entry.at < MAX_AGE_MS) break;
 			this.#pending.delete(id);
 		}
+		return [...this.#pending.values()];
 	}
 }
