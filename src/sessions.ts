@@ -21,14 +21,16 @@ function truncateTitle(title: string): string {
 	return Array.from(title).slice(0, TITLE_LENGTH).join('');
 }
 
-/** `sessions` with each session at most once: of two with one id, the first stays. */
-function unique(sessions: readonly SessionInfo[]): SessionInfo[] {
+/** `sessions` newest first, and each once: of two with one id, the first stays. */
+function newestFirst(sessions: readonly SessionInfo[]): SessionInfo[] {
 	const seen = new Set<string>();
-	return sessions.filter((session) => {
-		if (seen.has(session.id)) return false;
-		seen.add(session.id);
-		return true;
-	});
+	return sessions
+		.filter((session) => {
+			if (seen.has(session.id)) return false;
+			seen.add(session.id);
+			return true;
+		})
+		.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 /**
@@ -51,7 +53,7 @@ export function loadSessions(): SessionInfo[] {
 		}
 		// Newest first, as this module keeps the list: `saveSessions` keeps the
 		// first of it.
-		return unique(sessions).sort((a, b) => b.updatedAt - a.updatedAt);
+		return newestFirst(sessions);
 	} catch {
 		return [];
 	}
@@ -63,7 +65,9 @@ export function loadSessions(): SessionInfo[] {
  * sessions: the Worker keeps those.
  */
 export function saveSessions(sessions: readonly SessionInfo[]): void {
-	writeStorage(SESSIONS_KEY, JSON.stringify(sessions.slice(0, LIMIT)));
+	// Sorted and made unique as it is read, so that the first of the list is
+	// the newest whatever order it came in.
+	writeStorage(SESSIONS_KEY, JSON.stringify(newestFirst(sessions).slice(0, LIMIT)));
 }
 
 /** `sessions` with `id` first, titled `title` when it has none. */

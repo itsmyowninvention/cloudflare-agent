@@ -30,7 +30,7 @@ import { randomId } from './id';
 import type { ModelInfo, ToolInfo, TranscriptMessage, TranscriptPart } from './protocol';
 import { loadSessions, renameSession, saveSessions, touchSession, type SessionInfo } from './sessions';
 import { readStorage, writeStorage } from './storage';
-import { initialTheme, setTheme } from './theme';
+import { applyTheme, setTheme, storedTheme, systemTheme, type ThemeMode } from './theme';
 import { usePiSession, type ConnectionStatus } from './use-pi-session';
 import './styles.css';
 
@@ -109,19 +109,37 @@ function textOf(message: TranscriptMessage): string {
 }
 
 function ModeToggle() {
-	// The page opened on this mode already, as `index.html` applied it. It is
-	// kept here too, for a browser that was only following its OS, and shown
-	// and kept again on each switch.
-	const [mode, setMode] = useState(initialTheme);
+	// This browser's choice, or null while it only follows its OS.
+	const [chosen, setChosen] = useState<ThemeMode | null>(storedTheme);
+	// The OS's preference, which can change while the page is open.
+	const [system, setSystem] = useState(systemTheme);
+	const mode = chosen ?? system;
 
-	useEffect(() => setTheme(mode), [mode]);
+	useEffect(() => {
+		const query = window.matchMedia('(prefers-color-scheme: dark)');
+		const onChange = () => setSystem(systemTheme());
+		query.addEventListener('change', onChange);
+		return () => query.removeEventListener('change', onChange);
+	}, []);
+
+	// Shown on mount too, as the page may have opened on the OS's preference
+	// rather than on a choice. Only a choice is kept: until one is made, the
+	// page keeps following the OS.
+	useEffect(() => applyTheme(mode), [mode]);
+
+	/** Choose the other mode, and keep that choice. */
+	const toggle = () => {
+		const next: ThemeMode = mode === 'light' ? 'dark' : 'light';
+		setChosen(next);
+		setTheme(next);
+	};
 
 	return (
 		<Button
 			variant="ghost"
 			shape="square"
 			aria-label="Toggle theme"
-			onClick={() => setMode((value) => (value === 'light' ? 'dark' : 'light'))}
+			onClick={toggle}
 			icon={mode === 'light' ? <MoonIcon size={16} /> : <SunIcon size={16} />}
 		/>
 	);

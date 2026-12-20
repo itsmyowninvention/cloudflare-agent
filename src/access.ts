@@ -64,9 +64,12 @@ export async function verifyToken(token: string): Promise<string | null> {
 	}
 	if (response.status === 401) return null;
 	if (!response.ok) throw new Error(`The server answered ${response.status}.`);
-	const body: unknown = await response.json().catch(() => {
+	let body: unknown;
+	try {
+		body = await response.json();
+	} catch {
 		throw new Error('The server answered with a malformed body.');
-	});
+	}
 	const model = typeof body === 'object' && body !== null ? (body as { model?: unknown }).model : undefined;
 	if (typeof model !== 'string' || model === '') {
 		throw new Error('The server answered without naming a model.');

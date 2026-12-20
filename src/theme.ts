@@ -1,7 +1,7 @@
 /**
  * The page's color mode, `light` or `dark`: kept in local storage under
- * `THEME_KEY`, and applied to the document as its `data-mode` attribute, which
- * Kumo's styles follow.
+ * `THEME_KEY` once the browser chooses one, and applied to the document as
+ * its `data-mode` attribute, which Kumo's styles follow.
  *
  * `index.html` applies the mode before the page paints, with a copy of this
  * small enough to inline: keep the two in step.
@@ -18,7 +18,7 @@ function isMode(value: unknown): value is ThemeMode {
 	return MODES.some((mode) => mode === value);
 }
 
-/** The mode the OS prefers, for a browser that has not chosen one. */
+/** The mode the OS prefers, as `prefers-color-scheme` says now. */
 export function systemTheme(): ThemeMode {
 	return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
@@ -32,9 +32,12 @@ export function storedTheme(): ThemeMode | null {
 	return isMode(stored) ? stored : null;
 }
 
-/** The mode to start on: the one this browser chose, else the OS's. */
-export function initialTheme(): ThemeMode {
-	return storedTheme() ?? systemTheme();
+/** Show `mode`: Kumo's styles and the page's tokens follow the document's. */
+export function applyTheme(mode: ThemeMode): void {
+	document.documentElement.setAttribute('data-mode', mode);
+	// `color-scheme` is what the `light-dark()` tokens of `styles.css` and the
+	// browser's own canvas and controls follow.
+	document.documentElement.style.colorScheme = mode;
 }
 
 /**
@@ -42,10 +45,6 @@ export function initialTheme(): ThemeMode {
  * storage is full or blocked: the page follows it until it reloads.
  */
 export function setTheme(mode: ThemeMode): void {
-	document.documentElement.setAttribute('data-mode', mode);
-	// `color-scheme` is what the `light-dark()` tokens of `styles.css` and the
-	// browser's own canvas and controls follow; set here, the page has it
-	// before its styles load.
-	document.documentElement.style.colorScheme = mode;
+	applyTheme(mode);
 	writeStorage(THEME_KEY, mode);
 }
