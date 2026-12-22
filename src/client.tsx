@@ -1116,8 +1116,10 @@ function App() {
 	const onSignOut = useCallback(() => {
 		// The page is left whether or not the Worker hears: a session the
 		// browser kept is found by the next check, and its cookie ends with
-		// its time.
-		void signOut().catch(() => {});
+		// its time. That it was not heard is said, all the same.
+		const unheard = () =>
+			setAccess({ state: 'signed-out', error: 'The server could not be told you signed out. This session ends on its own, within a day.' });
+		void signOut().catch(unheard);
 		setAccess({ state: 'signed-out' });
 	}, []);
 

@@ -57,7 +57,9 @@ export function signInError(): string | null {
 export async function checkSession(): Promise<Session | null> {
 	let response: Response;
 	try {
-		response = await fetch(ROUTES.session);
+		// Asked afresh every time, and with the page's own cookies: a cached
+		// answer would say someone is signed in who is not.
+		response = await fetch(ROUTES.session, { cache: 'no-store', credentials: 'same-origin' });
 	} catch {
 		throw new SessionCheckError('Could not reach the server. Try again.');
 	}
