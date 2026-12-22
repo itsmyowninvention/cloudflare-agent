@@ -1118,7 +1118,11 @@ function App() {
 		// browser kept is found by the next check, and its cookie ends with
 		// its time. That it was not heard is said, all the same.
 		const unheard = () =>
-			setAccess({ state: 'signed-out', error: 'The server could not be told you signed out. This session ends on its own, within a day.' });
+			setAccess({
+				state: 'signed-out',
+				error: 'The server could not be told you signed out. This session ends on its own, within a day.',
+				retry: check,
+			});
 		void signOut().catch(unheard);
 		setAccess({ state: 'signed-out' });
 	}, []);

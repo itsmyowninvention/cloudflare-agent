@@ -58,8 +58,13 @@ export async function checkSession(): Promise<Session | null> {
 	let response: Response;
 	try {
 		// Asked afresh every time, and with the page's own cookies: a cached
-		// answer would say someone is signed in who is not.
-		response = await fetch(ROUTES.session, { cache: 'no-store', credentials: 'same-origin' });
+		// answer would say someone is signed in who is not. And not waited on
+		// for long: a Worker that has not answered in ten seconds is not reached.
+		response = await fetch(ROUTES.session, {
+			cache: 'no-store',
+			credentials: 'same-origin',
+			signal: AbortSignal.timeout(10_000),
+		});
 	} catch {
 		throw new SessionCheckError('Could not reach the server. Try again.');
 	}

@@ -268,7 +268,7 @@ async function discordUser(accessToken: string): Promise<SignedIn> {
 	const response = await fetch(USER_URL, { headers: { Authorization: `Bearer ${accessToken}` } });
 	if (!response.ok) throw new Error(`The user endpoint answered ${response.status}`);
 	const { id, username, global_name: globalName, avatar } = (await response.json()) as Record<string, unknown>;
-	if (typeof id !== 'string' || !/^\d+$/.test(id) || !(avatar === null || typeof avatar === 'string')) {
+	if (typeof id !== 'string' || !isSnowflake(id) || !(avatar === null || typeof avatar === 'string')) {
 		throw new Error('The user endpoint described no user');
 	}
 	// The display name is the global one; an account that has none goes by its
