@@ -213,8 +213,9 @@ describe('Pi agent worker', () => {
 		const response = await fetchHandler(request, testEnv(), ctx);
 		await waitOnExecutionContext(ctx);
 		expect(response.status).toBe(200);
+		// Who is signed in is said once, and kept by no one: not by a cache.
+		expect(response.headers.get('Cache-Control')).toBe('no-store');
 		expect(await response.json()).toEqual({
-			session: expect.any(String),
 			model: DEFAULT_MODEL_NAME,
 			user: {
 				id: USER.id,
@@ -256,7 +257,15 @@ describe('Pi agent worker', () => {
 		// was taken off it is refused as well.
 		const cookie = await signedInAs();
 		const request = new IncomingRequest(AGENT_URL, { headers: { Cookie: cookie } });
-		expect((await fetchHandler(request, testEnv({ DISCORD_ALLOWED_USER_IDS: '123, 456' }), createExecutionContext())).status).toBe(401);
+		// Not named by the list, whether it names others or, set to nothing but
+		// separators, no one: it is set, and so a list, though one left empty.
+		for (const listed of ['123, 456', ',', ' ', ' , \n']) {
+			expect((await fetchHandler(request, testEnv({ DISCORD_ALLOWED_USER_IDS: listed }), createExecutionContext())).status).toBe(401);
+		}
+		// Unset, or left empty as the example file ships it: every member may.
+		for (const nobody of [undefined, '']) {
+			expect((await fetchHandler(request, testEnv({ DISCORD_ALLOWED_USER_IDS: nobody }), createExecutionContext())).status).toBe(200);
+		}
 		// Whitespace around an id is not part of it.
 		const allowed = testEnv({ DISCORD_ALLOWED_USER_IDS: `123, ${USER.id}\n456` });
 		const ctx = createExecutionContext();
@@ -358,6 +367,8 @@ describe('Sign-in with Discord', () => {
 
 		expect(response.status).toBe(302);
 		expect(response.headers.get('Location')).toBe(`${ORIGIN}/`);
+		// Carrying a cookie that signs a session in, it is kept by no cache.
+		expect(response.headers.get('Cache-Control')).toBe('no-store');
 		// The attempt is over, and the session is signed: it holds the user, for a day.
 		expect(response.headers.getSetCookie()).toContain('discord-oauth=; Max-Age=0; Path=/api/auth/discord; HttpOnly; Secure; SameSite=Lax');
 		const [session] = sessionCookies(response);
@@ -535,6 +546,7 @@ describe('Sign-in with Discord', () => {
 		const fromThePage = await ending({ Origin: ORIGIN, Cookie: signed });
 		expect(fromThePage.status).toBe(204);
 		expect(fromThePage.headers.get('Set-Cookie')).toBe(ended);
+		expect(fromThePage.headers.get('Cache-Control')).toBe('no-store');
 		// A caller that names no origin is no browser, and holds no session to protect.
 		expect((await ending({})).headers.get('Set-Cookie')).toBe(ended);
 
