@@ -1,12 +1,31 @@
-# Copy this file to .dev.vars (which is gitignored) and set the value to a random secret,
-# for example: openssl rand -hex 32
+# Copy this file to .dev.vars (which is gitignored) and fill the values in.
 #
-# Every request to an agent must carry this token, as an `Authorization: Bearer <token>`
-# header, or as a `?token=<token>` query parameter for WebSocket clients. The page asks
-# for it on its first visit, or takes it from a `/?token=<token>` link, and remembers it.
+# The page is signed in to with Discord, by the members of one server only.
+# Create an application at https://discord.com/developers/applications and,
+# under OAuth2 > Redirects, add the Worker's origin followed by
+# /api/auth/discord/callback. For `pnpm dev` that is
+# http://localhost:5173/api/auth/discord/callback
 #
-# For the deployed Worker, set the same secret with: npx wrangler secret put AGENT_TOKEN
-AGENT_TOKEN=
+# For the deployed Worker, set each with: npx wrangler secret put <NAME>
+
+# The application's Client ID (Application > General Information).
+DISCORD_CLIENT_ID=
+
+# The application's Client Secret (OAuth2), which Discord shows once.
+DISCORD_CLIENT_SECRET=
+
+# The Discord server whose members may sign in: its id, which with Developer
+# Mode on (Settings > Advanced) is copied by right-clicking the server's name.
+DISCORD_GUILD_ID=
+
+# A random secret, for example: openssl rand -hex 32. It signs the cookie of a
+# sign-in, which lasts a day; changing it signs everyone out.
+SESSION_SECRET=
+
+# Optional: of the server's members, the Discord user ids that may sign in,
+# separated by commas. Leave it empty for any of them to sign in. For an id, in
+# Discord right-click a user and Copy User ID (Developer Mode on).
+DISCORD_ALLOWED_USER_IDS=
 
 # The key of the Zhipu coding plan (open.bigmodel.cn) the agent's model runs on. The
 # Worker calls Zhipu directly, as AI Gateway has no provider for it.

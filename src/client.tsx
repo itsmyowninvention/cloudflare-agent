@@ -1,13 +1,13 @@
-import { Badge, Button, Empty, InputArea, PoweredByCloudflare, Surface, Text } from '@cloudflare/kumo';
+import { Badge, Button, Empty, InputArea, LinkButton, PoweredByCloudflare, Surface, Text } from '@cloudflare/kumo';
 import {
 	ArrowUpIcon,
 	BrainIcon,
 	CaretDownIcon,
 	CheckCircleIcon,
 	CheckIcon,
+	DiscordLogoIcon,
 	FilePlusIcon,
 	GearIcon,
-	LockKeyIcon,
 	MagnifyingGlassIcon,
 	MoonIcon,
 	NotePencilIcon,
@@ -25,7 +25,7 @@ import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, use
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, Ref, RefObject } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Streamdown } from 'streamdown';
-import { clearToken, initialToken, socketQuery, storeToken, TokenCheckError, verifyToken } from './access';
+import { checkSession, SessionCheckError, signInError, signInPath, signOut, type User } from './access';
 import { randomId } from './id';
 import type { ModelInfo, ToolInfo, TranscriptMessage, TranscriptPart } from './protocol';
 import { loadSessions, renameSession, saveSessions, touchSession, type SessionInfo } from './sessions';
@@ -481,11 +481,13 @@ function ModelMenu({
 /**
  * The menu under the session's title: the sessions this browser opened, newest
  * first, to go back to one (each is its own agent, so the Worker still has the
- * transcript), and a way out. On narrow screens it also switches the model.
+ * transcript), and who is signed in, with a way out. On narrow screens it also
+ * switches the model.
  */
 function SessionMenu({
 	sessions,
 	session,
+	user,
 	models,
 	currentModel,
 	onOpen,
@@ -495,6 +497,8 @@ function SessionMenu({
 }: {
 	sessions: readonly SessionInfo[];
 	session: string;
+	/** Who is signed in, as the menu shows at its end. */
+	user: User;
 	models: readonly ModelInfo[];
 	/** The session's model, as `provider/model`, until it says its own. */
 	currentModel: string;
@@ -544,11 +548,19 @@ function SessionMenu({
 					<p className="px-3 pt-1 pb-0.5 text-[10px] font-semibold tracking-wide text-kumo-inactive uppercase">Model</p>
 					<ModelRows models={models} currentModel={currentModel} onPick={onPick} />
 				</div>
-				<div className="mt-1 flex border-t border-kumo-line pt-1">
-					<Button variant="ghost" size="sm" className="flex-1" icon={<PlusIcon size={14} />} onClick={onNew}>
+				<div className="mt-1 border-t border-kumo-line pt-1">
+					<Button variant="ghost" size="sm" className="w-full" icon={<PlusIcon size={14} />} onClick={onNew}>
 						New session
 					</Button>
-					<Button variant="ghost" size="sm" shape="square" aria-label="Sign out" icon={<SignOutIcon size={14} />} onClick={onSignOut} />
+					<div className="flex items-center gap-1">
+						<span className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-xs text-kumo-subtle">
+							<img src={user.avatarUrl} alt="" className="size-5 shrink-0 rounded-full" />
+							<span className="truncate">{user.name}</span>
+						</span>
+						<Button variant="ghost" size="sm" icon={<SignOutIcon size={14} />} onClick={onSignOut}>
+							Sign out
+						</Button>
+					</div>
 				</div>
 			</div>
 		</div>
@@ -682,13 +694,16 @@ const Composer = memo(function Composer({ ref, connected, running, onSubmit, onA
 });
 
 function Chat({
-	token,
+	user,
 	defaultModel,
+	onSessionLost,
 	onSignOut,
 }: {
-	token: string;
+	user: User;
 	/** The model a new session runs on, as `provider/model`, until the session says its own. */
 	defaultModel: string;
+	/** The session ended while the page was open: the page shows the sign-in again. */
+	onSessionLost: () => void;
 	onSignOut: () => void;
 }) {
 	const [session, setSession] = useState(currentSession);
@@ -704,6 +719,18 @@ function Chat({
 	// then, not while they read earlier ones.
 	const following = useRef(true);
 	const lastScrollTop = useRef(0);
+	// A session ends on its own while the page may stay open, and the socket
+	// that closed would only show as one that never reconnects: so the Worker
+	// is asked, as the page cannot read the cookie. A Worker that cannot be
+	// reached says nothing, and the next close asks again.
+	const onClosed = useCallback(() => {
+		void checkSession().then(
+			(found) => {
+				if (found === null) onSessionLost();
+			},
+			() => {},
+		);
+	}, [onSessionLost]);
 	const {
 		status,
 		messages,
@@ -725,7 +752,7 @@ function Chat({
 		setModel,
 		loadEarlier,
 		fillGap,
-	} = usePiSession(session, socketQuery(token));
+	} = usePiSession(session, onClosed);
 	// Until the session exists and names its model, it runs on the Worker's default.
 	const currentModel = model ? `${model.provider}/${model.modelId}` : defaultModel;
 	const runningTools = running_.map((tool) => tool.name);
@@ -839,6 +866,7 @@ function Chat({
 									<SessionMenu
 										sessions={sessions}
 										session={session}
+										user={user}
 										models={models}
 										currentModel={currentModel}
 										onOpen={openSession}
@@ -975,109 +1003,95 @@ function Chat({
 	);
 }
 
-/** Asks for the access token, which the page cannot guess. */
-function TokenForm({ error, onSubmit }: { error?: string; onSubmit: (token: string) => void }) {
-	const [token, setToken] = useState('');
+/** Sends the browser to Discord to sign in, which the page cannot do in its place. */
+function SignIn({ error, retry }: { error?: string; retry?: () => void }) {
 	return (
 		<div className="grid min-h-dvh place-items-center bg-kumo-elevated px-5 text-kumo-default">
 			<Surface className="w-full max-w-sm rounded-2xl p-6 ring ring-kumo-line">
 				<div className="flex size-10 items-center justify-center rounded-xl bg-kumo-brand text-white">
-					<LockKeyIcon size={20} weight="bold" />
+					<BrainIcon size={20} weight="bold" />
 				</div>
 				<h1 className="mt-4 text-base font-semibold">Pi agent</h1>
-				<p className="mt-1 text-sm text-kumo-subtle">This agent is private. Enter its access token to continue.</p>
-				<form
-					onSubmit={(event) => {
-						event.preventDefault();
-						const value = token.trim();
-						if (value) onSubmit(value);
-					}}
-					className="mt-4"
-				>
-					<input
-						type="password"
-						value={token}
-						onChange={(event) => setToken(event.target.value)}
-						autoFocus
-						autoComplete="off"
-						spellCheck={false}
-						placeholder="Access token"
-						aria-label="Access token"
-						className="w-full rounded-lg border border-kumo-line bg-kumo-base px-3 py-2 text-sm focus:ring-2 focus:ring-kumo-ring focus:outline-none"
-					/>
-					{error ? (
-						<p role="alert" className="mt-2 text-sm text-kumo-danger">
-							{error}
-						</p>
-					) : null}
-					<Button type="submit" variant="primary" className="mt-4 w-full" disabled={token.trim() === ''}>
-						Continue
+				<p className="mt-1 text-sm text-kumo-subtle">This agent is private: only members of its Discord server may sign in.</p>
+				{error ? (
+					<p role="alert" className="mt-3 text-sm text-kumo-danger">
+						{error}
+					</p>
+				) : null}
+				<LinkButton href={signInPath} variant="primary" icon={<DiscordLogoIcon size={18} weight="fill" />} className="mt-4 w-full">
+					Sign in with Discord
+				</LinkButton>
+				{retry ? (
+					<Button variant="secondary" className="mt-2 w-full" onClick={retry}>
+						Check again
 					</Button>
-				</form>
+				) : null}
 			</Surface>
 		</div>
 	);
 }
 
-/** Whether the page may talk to the agent: the access token, once the Worker accepted it, and the model it named. */
+/**
+ * Whether the page may talk to the agent: a session the Worker signed, once
+ * it said who is signed in, and the model it named.
+ */
 type Access =
-	| { readonly state: 'form'; readonly error?: string }
-	| { readonly state: 'checking'; readonly token: string }
-	| { readonly state: 'ok'; readonly token: string; readonly model: string };
+	| { readonly state: 'checking' }
+	| { readonly state: 'signed-out'; readonly error?: string; readonly retry?: () => void }
+	| { readonly state: 'ok'; readonly model: string; readonly user: User };
 
 function App() {
-	const [access, setAccess] = useState<Access>(() => {
-		const token = initialToken();
-		return token === null ? { state: 'form' } : { state: 'checking', token };
-	});
+	const [access, setAccess] = useState<Access>({ state: 'checking' });
 
-	// A token is checked before any socket opens: a refused one would only
-	// show as a socket that never connects.
-	useEffect(() => {
-		if (access.state !== 'checking') return;
-		const { token } = access;
+	// The session is checked before any socket opens: without one, the socket
+	// would only show as one that never connects.
+	const check = useCallback(() => {
 		let current = true;
-		const check = async () => {
+		setAccess({ state: 'checking' });
+		const run = async () => {
 			try {
-				const model = await verifyToken(token);
+				const found = await checkSession();
 				if (!current) return;
-				if (model !== null) {
-					storeToken(token);
-					setAccess({ state: 'ok', token, model });
+				if (found === null) {
+					// What the last sign-in said is shown once, with the sign-in it was about.
+					setAccess({ state: 'signed-out', error: signInError() ?? undefined });
 				} else {
-					clearToken();
-					setAccess({ state: 'form', error: 'The server refused this access token.' });
+					setAccess({ state: 'ok', model: found.model, user: found.user });
 				}
 			} catch (error) {
-				// The stored token is kept: the next load checks it again, and
-				// lets the user in once the server answers. Only a refused one
-				// is cleared.
 				if (!current) return;
-				// The token check's own reasons are for the page; anything else is not.
-				const reason = error instanceof TokenCheckError ? error.message : 'Could not reach the server. Try again.';
-				setAccess({ state: 'form', error: reason });
+				// The session check's own reasons are for the page; anything else is not.
+				const reason = error instanceof SessionCheckError ? error.message : 'Could not reach the server. Try again.';
+				// The Worker could not say, so the page asks again when the user does.
+				setAccess({ state: 'signed-out', error: reason, retry: check });
 			}
 		};
-		void check();
+		void run();
 		return () => {
 			current = false;
 		};
-	}, [access]);
+	}, []);
 
-	if (access.state !== 'ok') {
-		if (access.state === 'checking') {
-			return <div className="grid min-h-dvh place-items-center bg-kumo-elevated text-sm text-kumo-subtle">Checking the access token…</div>;
-		}
-		return <TokenForm error={access.error} onSubmit={(token) => setAccess({ state: 'checking', token })} />;
+	useEffect(() => check(), [check]);
+
+	if (access.state === 'checking') {
+		return <div className="grid min-h-dvh place-items-center bg-kumo-elevated text-sm text-kumo-subtle">Checking the session…</div>;
+	}
+	if (access.state === 'signed-out') {
+		return <SignIn error={access.error} retry={access.retry} />;
 	}
 
 	return (
 		<Chat
-			token={access.token}
+			user={access.user}
 			defaultModel={access.model}
+			onSessionLost={() => setAccess({ state: 'signed-out', error: 'Your session ended. Sign in again.' })}
 			onSignOut={() => {
-				clearToken();
-				setAccess({ state: 'form' });
+				// The page is left whether or not the Worker hears: a session
+				// the browser kept is found by the next check, and its cookie
+				// ends with its time.
+				void signOut().catch(() => {});
+				setAccess({ state: 'signed-out' });
 			}}
 		/>
 	);

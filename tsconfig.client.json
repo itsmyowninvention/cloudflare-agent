@@ -19,5 +19,5 @@
 		"types": ["vite/client"]
 	},
 	"include": ["src/**/*.ts", "src/**/*.tsx"],
-	"exclude": ["src/index.ts", "src/sockets.ts", "src/workspace.ts"]
+	"exclude": ["src/index.ts", "src/sockets.ts", "src/workspace.ts", "src/discord.ts", "src/session.ts"]
 }

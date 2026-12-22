@@ -1,82 +1,95 @@
 /**
- * The page's access token: the Worker's `AGENT_TOKEN` secret. Every request to an
- * agent carries it, so the page keeps it in local storage and sends it in the
- * socket's URL (`?token=`), as browsers cannot set headers on a WebSocket upgrade.
- *
- * A `?token=` in the page's own URL is taken as the token, stored, and removed from
- * the address bar, so a link can hand it over without leaving it in history.
+ * The page's access: a session the Worker signs when the browser signs in
+ * with Discord, as a cookie the browser sends on its own. The page keeps
+ * nothing: it asks the Worker who is signed in, sends the browser to Discord
+ * to sign in, and asks the Worker to end the session.
  */
-import { readStorage, writeStorage } from './storage';
 
-const TOKEN_KEY = 'agent-token';
-const TOKEN_QUERY = 'token';
-/** The Worker's endpoint that says whether it accepts a token. */
+/** The Worker's endpoint that says who is signed in, and the model a new session runs on. */
 const SESSION_PATH = '/api/session';
+/** Where the browser goes to sign in with Discord. */
+const SIGN_IN_PATH = '/api/auth/discord';
+/** What ends the session. */
+const SIGN_OUT_PATH = '/api/auth/logout';
+/** What the sign-in's callback says through the page's URL when it signed no one in. */
+const ERROR_QUERY = 'auth_error';
 
-/** Why the Worker could not say whether it takes the token, in a sentence for the page to show as it is. */
-export class TokenCheckError extends Error {}
+/** Why the Worker could not say who is signed in, in a sentence for the page to show as it is. */
+export class SessionCheckError extends Error {}
+
+/** Who is signed in, as the page shows them. */
+export type User = {
+	readonly id: string;
+	readonly name: string;
+	/** Where Discord keeps the avatar: a default one when the account has none of its own. */
+	readonly avatarUrl: string;
+};
+
+export type Session = {
+	/** The model a new session runs on, as `provider/model`. */
+	readonly model: string;
+	readonly user: User;
+};
+
+/** Where the browser goes to sign in with Discord. */
+export const signInPath = SIGN_IN_PATH;
 
 /**
- * The token to start with: the one in the URL, else the stored one. A
- * `?token=` in the URL is removed from the address bar whatever it holds: an
- * empty one is no token, so the stored one is used instead.
+ * Why the last sign-in did not go through, as the Worker said through the
+ * page's URL, or null when it said nothing. Whatever was there is removed
+ * from the address bar, so that a reload does not say it again.
  */
-export function initialToken(): string | null {
+export function signInError(): string | null {
 	const url = new URL(window.location.href);
-	const fromUrl = url.searchParams.get(TOKEN_QUERY);
-	if (fromUrl === null) return readStorage(TOKEN_KEY);
-	url.searchParams.delete(TOKEN_QUERY);
+	const said = url.searchParams.get(ERROR_QUERY);
+	if (said === null) return null;
+	url.searchParams.delete(ERROR_QUERY);
 	window.history.replaceState(null, '', url.href);
-	if (fromUrl === '') return readStorage(TOKEN_KEY);
-	// Kept for the next visit as far as storage takes it: this page has it either way.
-	writeStorage(TOKEN_KEY, fromUrl);
-	return fromUrl;
-}
-
-/** Keep `token` for the next visit. */
-export function storeToken(token: string): void {
-	writeStorage(TOKEN_KEY, token);
-}
-
-export function clearToken(): void {
-	writeStorage(TOKEN_KEY, null);
-}
-
-/** The query the socket's URL carries. */
-export function socketQuery(token: string): Record<string, string> {
-	return { [TOKEN_QUERY]: token };
+	return said;
 }
 
 /**
- * Whether the Worker accepts `token`, asked the way a browser can: any agent
- * request without it is refused with 401 before it reaches an agent.
+ * Who is signed in and the model a new session runs on, asked the way a
+ * browser can: any agent request without a session is refused with 401
+ * before it reaches an agent.
  *
- * Resolves with the model a new session runs on, as `provider/model`, or with
- * null when the Worker refuses the token. Rejects with a `TokenCheckError`,
- * whose message is for the page to show as it is, when the Worker cannot
- * say: it cannot be reached, it answers with another error, or its answer is
- * not the one this page expects.
+ * Resolves with null when no one is signed in. Rejects with a
+ * `SessionCheckError`, whose message is for the page to show as it is, when
+ * the Worker cannot say: it cannot be reached, it answers with another
+ * error, or its answer is not the one this page expects.
  */
-export async function verifyToken(token: string): Promise<string | null> {
+export async function checkSession(): Promise<Session | null> {
 	let response: Response;
 	try {
-		response = await fetch(SESSION_PATH, {
-			headers: { Authorization: `Bearer ${token}` },
-		});
+		response = await fetch(SESSION_PATH);
 	} catch {
-		throw new TokenCheckError('Could not reach the server. Try again.');
+		throw new SessionCheckError('Could not reach the server. Try again.');
 	}
 	if (response.status === 401) return null;
-	if (!response.ok) throw new TokenCheckError(`The server answered ${response.status}.`);
+	if (!response.ok) throw new SessionCheckError(`The server answered ${response.status}.`);
 	let body: unknown;
 	try {
 		body = await response.json();
 	} catch {
-		throw new TokenCheckError('The server answered with a malformed body.');
+		throw new SessionCheckError('The server answered with a malformed body.');
 	}
-	const model = typeof body === 'object' && body !== null ? (body as { model?: unknown }).model : undefined;
+	const record = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {};
+	const { model, user } = record;
 	if (typeof model !== 'string' || model === '') {
-		throw new TokenCheckError('The server answered without naming a model.');
+		throw new SessionCheckError('The server answered without naming a model.');
 	}
-	return model;
+	const unnamed = new SessionCheckError('The server answered without saying who is signed in.');
+	if (typeof user !== 'object' || user === null) throw unnamed;
+	const { id, name, avatarUrl } = user as Record<string, unknown>;
+	if (typeof id !== 'string' || typeof name !== 'string' || typeof avatarUrl !== 'string') throw unnamed;
+	return { model, user: { id, name, avatarUrl } };
+}
+
+/**
+ * End the session: the Worker tells the browser to drop its cookie.
+ * Rejects when the Worker cannot be reached or answers with an error.
+ */
+export async function signOut(): Promise<void> {
+	const response = await fetch(SIGN_OUT_PATH, { method: 'POST' });
+	if (!response.ok) throw new SessionCheckError(`The server answered ${response.status}.`);
 }

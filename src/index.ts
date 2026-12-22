@@ -8,6 +8,7 @@ import { Lifecycle } from 'agents/lifecycle';
 import { routeAgentRequest } from 'agents/routing';
 import { WebSockets } from 'agents/websockets';
 import { DEFAULT_MODEL, DEFAULT_MODEL_NAME } from './config';
+import { admittedOn, avatarUrl, handleDiscordRoute, isDiscordRoute } from './discord';
 import { PiSessionSockets } from './sockets';
 import { createWorkspaceTools } from './workspace';
 
@@ -33,44 +34,6 @@ function createAgentModels(env: Env): MutableModels {
 	});
 	models.setProvider(zaiCodingCnProvider());
 	return models;
-}
-
-const encoder = new TextEncoder();
-
-/**
- * Whether `presented` is the secret `token`, in a comparison whose time
- * depends on nothing of the secret but its length: it is one pass over the
- * secret's bytes, whatever was presented.
- */
-function secretMatches(presented: string, token: string): boolean {
-	const given = encoder.encode(presented);
-	const wanted = encoder.encode(token);
-	const sameLength = given.byteLength === wanted.byteLength;
-	// Of another length, the secret is compared with itself, so that a wrong
-	// length takes no less time than a wrong byte.
-	const equal = crypto.subtle.timingSafeEqual(sameLength ? given : wanted, wanted);
-	return sameLength && equal;
-}
-
-/**
- * Refuses a request that does not carry the `AGENT_TOKEN` secret, as a Bearer token or,
- * because browsers cannot set an `Authorization` header on a WebSocket upgrade, as a
- * `token` query parameter.
- *
- * A secret that is set but empty refuses everything: `required` in
- * wrangler.jsonc asks that it be set, not that it hold anything, and an empty
- * one would be carried by any request with an empty token of its own.
- * https://developers.cloudflare.com/agents/runtime/routing/authentication/
- */
-function checkAgentToken(request: Request, token: string): Response | undefined {
-	const authorization = request.headers.get('Authorization');
-	const presented = authorization?.startsWith('Bearer ')
-		? authorization.slice('Bearer '.length)
-		: new URL(request.url).searchParams.get('token');
-	if (presented === null || token === '' || !secretMatches(presented, token)) {
-		return new Response('Unauthorized', { status: 401 });
-	}
-	return undefined;
 }
 
 /**
@@ -199,13 +162,24 @@ export class Assistant extends DurableObject<Env> {
 
 export default {
 	async fetch(request, env): Promise<Response> {
+		const { pathname } = new URL(request.url);
+		// The sign-in routes answer without a session: they are how one is got and ended.
+		if (isDiscordRoute(pathname)) return handleDiscordRoute(request, env);
 		// Both hooks: one unchecked, and that kind of request reaches every agent unauthenticated.
-		const check = (req: Request) => checkAgentToken(req, env.AGENT_TOKEN);
-		if (new URL(request.url).pathname === '/api/session') {
-			// A fresh session id for the page to open its WebSocket against, and the
-			// model it will run on. The page also uses it to check its token.
-			const refused = check(request);
-			return refused ?? Response.json({ session: crypto.randomUUID(), model: DEFAULT_MODEL_NAME });
+		// The session's cookie comes with the request, a WebSocket upgrade as much as any other.
+		const check = async (req: Request) =>
+			(await admittedOn(req, env)) === null ? new Response('Unauthorized', { status: 401 }) : undefined;
+		if (pathname === '/api/session') {
+			// A fresh session id for the page to open its WebSocket against, the
+			// model it will run on, and who is signed in. The page checks its
+			// session with it before any socket opens.
+			const user = await admittedOn(request, env);
+			if (user === null) return new Response('Unauthorized', { status: 401 });
+			return Response.json({
+				session: crypto.randomUUID(),
+				model: DEFAULT_MODEL_NAME,
+				user: { id: user.id, name: user.name, avatarUrl: avatarUrl(user) },
+			});
 		}
 		return (
 			(await routeAgentRequest(request, env, { onBeforeConnect: check, onBeforeRequest: check })) ??
