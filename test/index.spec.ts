@@ -3,7 +3,7 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 import { DEFAULT_MODEL_NAME } from '../src/config';
 import handler from '../src/index';
 import { ROUTES } from '../src/routes';
-import { sessionCookie, signedInOn, type SignedIn } from '../src/session';
+import { sessionCookie, signatureOf, signedInOn, type SignedIn } from '../src/session';
 import { isSignInFailure, SIGN_IN_FAILURE } from '../src/sign-in';
 
 // For now, you'll need to do something like this to get a correctly-typed
@@ -290,11 +290,12 @@ describe('Sign-in with Discord', () => {
 		expect(authorize.searchParams.get('code_challenge')).toMatch(/^[A-Za-z0-9_-]{43}$/);
 		// The attempt is kept where the page cannot read it, and only the
 		// callback's path brings it back: which is under the sign-in's path, as
-		// the cookie is scoped to that.
+		// the cookie is scoped to that. It is signed too: the state and the
+		// verifier, and over both a signature of this Worker's.
 		expect(ROUTES.callback.startsWith(`${ROUTES.signIn}/`)).toBe(true);
 		expect(response.headers.get('Set-Cookie')).toMatch(
 			new RegExp(
-				`^discord-oauth=${authorize.searchParams.get('state')}\\.[0-9a-f]{64}; Max-Age=600; Path=/api/auth/discord; HttpOnly; Secure; SameSite=Lax$`,
+				`^discord-oauth=${authorize.searchParams.get('state')}\\.[0-9a-f]{64}\\.[A-Za-z0-9_-]{43}; Max-Age=600; Path=/api/auth/discord; HttpOnly; Secure; SameSite=Lax$`,
 			),
 		);
 	});
@@ -334,6 +335,17 @@ describe('Sign-in with Discord', () => {
 		const { state, cookie } = await startSignIn();
 		const callback = new URL(callbackWith('a-code', state));
 		const { calls } = mockDiscord();
+		// A planted attempt: a cookie of this name written from elsewhere under
+		// the same domain, with a state and a verifier of the planter's own. Not
+		// this Worker's, it is not read, whatever names it: unsigned, its
+		// signature changed, or signed with another secret.
+		const [plantedState, plantedVerifier = '', plantedSignature = ''] = cookie.slice('discord-oauth='.length).split('.');
+		const flipped = (text: string) => `${text.startsWith('A') ? 'B' : 'A'}${text.slice(1)}`;
+		const planted = [
+			`discord-oauth=${plantedState}.${plantedVerifier}`,
+			`discord-oauth=${plantedState}.${plantedVerifier}.${flipped(plantedSignature)}`,
+			`discord-oauth=${plantedState}.${plantedVerifier}.${await signatureOf(`${plantedState}.${plantedVerifier}`, 'another-secret')}`,
+		];
 		const cases: [URL, string | null][] = [
 			// No attempt of this Worker's: no cookie at all.
 			[callback, null],
@@ -344,6 +356,8 @@ describe('Sign-in with Discord', () => {
 			[new URL(`${callback.href}&iss=https%3A%2F%2Fanother.example`), cookie],
 			// No code to trade.
 			[new URL(`${ORIGIN}${ROUTES.callback}?state=${state}`), cookie],
+			// A planted attempt, with the code and the state the planter chose.
+			...planted.map((value) => [callback, value] as [URL, string]),
 		];
 		for (const [url, attempt] of cases) {
 			const response = await fetchHandler(

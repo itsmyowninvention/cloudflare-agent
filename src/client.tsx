@@ -732,8 +732,15 @@ function Chat({
 	// Whether a close's question is still out: while a socket reconnects,
 	// closes come faster than answers, and one question at a time is enough.
 	const asking = useRef(false);
+	// Whether a close came while one was out. It is asked about once that one
+	// answers: the answer may be of a session that ended meanwhile.
+	const askedAgain = useRef(false);
 	const onClosed = useCallback(() => {
-		if (leaving.current || asking.current) return;
+		if (leaving.current) return;
+		if (asking.current) {
+			askedAgain.current = true;
+			return;
+		}
 		asking.current = true;
 		const ask = async () => {
 			try {
@@ -748,6 +755,10 @@ function Chat({
 				// Nothing is said of a Worker that cannot be reached.
 			} finally {
 				asking.current = false;
+				if (askedAgain.current) {
+					askedAgain.current = false;
+					onClosed();
+				}
 			}
 		};
 		void ask();
@@ -1120,7 +1131,7 @@ function App() {
 		const unheard = () =>
 			setAccess({
 				state: 'signed-out',
-				error: 'The server could not be told you signed out. This session ends on its own, within a day.',
+				error: 'The server could not be told you signed out. This session ends on its own when its time is up.',
 				retry: check,
 			});
 		void signOut().catch(unheard);
