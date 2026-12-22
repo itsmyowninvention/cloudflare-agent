@@ -724,15 +724,21 @@ function Chat({
 	// is asked, as the page cannot read the cookie. A Worker that cannot be
 	// reached says nothing, and the next close asks again.
 	//
-	// Not when the user is signing out, though: the page leaves with their
-	// word, and the socket closes with the page. To ask then is to find the
-	// session just ended, and to say so over the sign-in they asked for.
+	// Not once the page is leaving, though. It leaves when the user signs out,
+	// and when the session is found ended: the socket closes with it, and to
+	// ask then is to find what is already known, and to say it once more over
+	// the sign-in.
 	const leaving = useRef(false);
 	const onClosed = useCallback(() => {
 		if (leaving.current) return;
 		void checkSession().then(
 			(found) => {
-				if (found === null) onSessionLost();
+				if (found === null) {
+					// The page leaves with that, and the socket with the page: the
+					// close that follows is not asked about.
+					leaving.current = true;
+					onSessionLost();
+				}
 			},
 			() => {},
 		);
@@ -1053,11 +1059,20 @@ type Access =
 
 function App() {
 	const [access, setAccess] = useState<Access>({ state: 'checking' });
+	// Whether the page is still mounted: a check that settles after it is gone
+	// says nothing, from wherever it was started.
+	const mounted = useRef(false);
+	useEffect(() => {
+		mounted.current = true;
+		return () => {
+			mounted.current = false;
+		};
+	}, []);
 
 	// The session is checked before any socket opens: without one, the socket
-	// would only show as one that never connects.
+	// would only show as one that never connects. And again when the user asks,
+	// after the Worker could not say.
 	const check = useCallback(() => {
-		let current = true;
 		setAccess({ state: 'checking' });
 		// What the last sign-in said is taken out of the address bar now,
 		// whatever this check comes to: left there, it would be said again by
@@ -1066,7 +1081,7 @@ function App() {
 		const run = async () => {
 			try {
 				const found = await checkSession();
-				if (!current) return;
+				if (!mounted.current) return;
 				if (found === null) {
 					// Said once, with the sign-in it was about.
 					setAccess({ state: 'signed-out', error: said });
@@ -1074,7 +1089,7 @@ function App() {
 					setAccess({ state: 'ok', model: found.model, user: found.user });
 				}
 			} catch (error) {
-				if (!current) return;
+				if (!mounted.current) return;
 				// The session check's own reasons are for the page; anything else is not.
 				const reason = error instanceof SessionCheckError ? error.message : 'Could not reach the server. Try again.';
 				// The Worker could not say, so the page asks again when the user does.
@@ -1082,9 +1097,6 @@ function App() {
 			}
 		};
 		void run();
-		return () => {
-			current = false;
-		};
 	}, []);
 
 	useEffect(() => check(), [check]);

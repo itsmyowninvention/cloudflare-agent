@@ -204,8 +204,10 @@ async function finishSignIn(request: Request, env: Env): Promise<Response> {
 	};
 
 	if (query.has('error')) return back(DiscordFailure.refused);
-	// Discord names itself in `iss`: another issuer is another server's answer,
-	// and one named twice is not Discord's.
+	// Discord names itself in `iss` when it answers: another issuer named there
+	// is another server's answer, and so is one named twice. What the answer is
+	// bound by is the attempt's state, checked next; with one server to ask, an
+	// `iss` left out has nothing more to say.
 	if (!query.getAll('iss').every((issuer) => issuer === ISSUER)) return back(DiscordFailure.unchecked);
 	if (!configured(env)) {
 		console.error(
@@ -301,8 +303,8 @@ async function isInGuild(accessToken: string, guildId: string): Promise<boolean>
  */
 function endSession(request: Request): Response {
 	if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 });
-	// A caller that names no origin is no browser, and has no cookie of this
-	// page's to end.
+	// A request that names no origin is not a browser's: a browser names the
+	// origin of every POST it makes, and only a browser's could sign a user out.
 	const origin = request.headers.get('Origin');
 	if (origin !== null && origin !== new URL(request.url).origin) return new Response('Forbidden', { status: 403 });
 	return new Response(null, { status: 204, headers: { 'Set-Cookie': sessionEnded() } });
