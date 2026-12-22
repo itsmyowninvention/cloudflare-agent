@@ -20,7 +20,17 @@
  *
  * https://discord.com/developers/docs/topics/oauth2
  */
-import { base64url, cookieValue, matchesSecret, sessionCookie, sessionEnded, signedInOn, type SignedIn } from './session';
+import {
+	base64url,
+	cookieValue,
+	isSnowflake,
+	matchesSecret,
+	sessionCookie,
+	sessionEnded,
+	signatureOf,
+	signedInOn,
+	type SignedIn,
+} from './session';
 import { ROUTES } from './routes';
 import type { SignInFailure } from './sign-in';
 
@@ -84,11 +94,6 @@ export function avatarUrl(user: SignedIn): string {
 	return `https://cdn.discordapp.com/embed/avatars/${(BigInt(user.id) >> 22n) % 6n}.png`;
 }
 
-/** A Discord id, which is a snowflake: digits only. A binding that is missing is `undefined` at runtime, whatever the type says, and is no id. */
-function isSnowflake(id: string | undefined): boolean {
-	return /^\d+$/.test(id ?? '');
-}
-
 /**
  * Whether a secret is set to something: a binding that is missing is
  * `undefined` at runtime, whatever the type says.
@@ -141,6 +146,18 @@ function attemptCookie(value: string, maxAge: number): string {
 	return `${ATTEMPT_COOKIE}=${value}; Max-Age=${maxAge}; Path=${ROUTES.signIn}; HttpOnly; Secure; SameSite=Lax`;
 }
 
+/**
+ * What the attempt's cookie holds: the state and the verifier, and a
+ * signature over both, made with the session's secret. Signed, as a cookie
+ * of this name planted from another site under the same domain, with a state
+ * and a verifier of the planter's own, would otherwise pass for an attempt of
+ * this Worker's, and sign the browser in as whoever's code came back with it.
+ */
+async function attemptValue(state: string, verifier: string, env: Env): Promise<string> {
+	const attempt = `${state}.${verifier}`;
+	return `${attempt}.${await signatureOf(attempt, env.SESSION_SECRET)}`;
+}
+
 /** `bytes` of randomness, as hex. */
 function randomHex(bytes: number): string {
 	return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -183,7 +200,7 @@ async function startSignIn(request: Request, env: Env): Promise<Response> {
 		code_challenge_method: 'S256',
 	}).toString();
 	const response = redirect(authorize.href);
-	response.headers.append('Set-Cookie', attemptCookie(`${state}.${verifier}`, ATTEMPT_SECONDS));
+	response.headers.append('Set-Cookie', attemptCookie(await attemptValue(state, verifier, env), ATTEMPT_SECONDS));
 	return response;
 }
 
@@ -211,17 +228,23 @@ async function finishSignIn(request: Request, env: Env): Promise<Response> {
 	// `iss` left out has nothing more to say.
 	if (!query.getAll('iss').every((issuer) => issuer === ISSUER)) return back('unchecked');
 	if (!configured(env)) return back('unconfigured');
-	// The attempt this browser left with: its state, and the verifier of its challenge.
-	const attempt = cookieValue(request, ATTEMPT_COOKIE) ?? '';
-	const dot = attempt.indexOf('.');
-	if (dot < 1) return back('unchecked');
-	const started = attempt.slice(0, dot);
-	const verifier = attempt.slice(dot + 1);
-	const code = query.get('code');
-	const state = query.get('state');
-	if (code === null || code === '' || verifier === '' || state === null || !matchesSecret(state, started)) {
+	// The attempt this browser left with: its state, the verifier of its
+	// challenge, and the signature over both. None of the three holds a dot.
+	const [started = '', verifier = '', signature = '', ...more] = (cookieValue(request, ATTEMPT_COOKIE) ?? '').split('.');
+	// Checked to be this Worker's own before any of it is read: a planted
+	// attempt is not one, whatever state it names.
+	if (
+		started === '' ||
+		verifier === '' ||
+		signature === '' ||
+		more.length > 0 ||
+		!matchesSecret(signature, await signatureOf(`${started}.${verifier}`, env.SESSION_SECRET))
+	) {
 		return back('unchecked');
 	}
+	const code = query.get('code');
+	const state = query.get('state');
+	if (code === null || code === '' || state === null || !matchesSecret(state, started)) return back('unchecked');
 	let user: SignedIn;
 	let inGuild: boolean;
 	try {

@@ -56,6 +56,11 @@ function fromBase64url(text: string): Uint8Array | null {
 	}
 }
 
+/** Whether `id` is a Discord id, which is a snowflake: digits only, and nothing less. */
+export function isSnowflake(id: unknown): id is string {
+	return typeof id === 'string' && /^\d+$/.test(id);
+}
+
 /**
  * Whether `presented` is `wanted`, in a comparison whose time depends on
  * nothing of `wanted` but its length: it is one pass over the wanted's bytes,
@@ -72,7 +77,7 @@ export function matchesSecret(presented: string, wanted: string): boolean {
 }
 
 /** The HMAC-SHA256 of `text` under `secret`, as base64url. */
-async function signatureOf(text: string, secret: string): Promise<string> {
+export async function signatureOf(text: string, secret: string): Promise<string> {
 	const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
 	return base64url(new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(text))));
 }
@@ -132,8 +137,7 @@ export async function signedInOn(request: Request, env: Env): Promise<SignedIn |
 	// whether the session still stands.
 	const { sub, name, avatar, exp } = claims as Record<string, unknown>;
 	if (
-		typeof sub !== 'string' ||
-		sub === '' ||
+		!isSnowflake(sub) ||
 		typeof name !== 'string' ||
 		!(avatar === null || typeof avatar === 'string') ||
 		typeof exp !== 'number' ||
