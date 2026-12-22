@@ -729,21 +729,28 @@ function Chat({
 	// ask then is to find what is already known, and to say it once more over
 	// the sign-in.
 	const leaving = useRef(false);
+	// Whether a close's question is still out: while a socket reconnects,
+	// closes come faster than answers, and one question at a time is enough.
+	const asking = useRef(false);
 	const onClosed = useCallback(() => {
-		if (leaving.current) return;
-		void checkSession().then(
-			(found) => {
-				// Read again here, as closes may overlap while the socket
-				// reconnects: the first to find the session gone made the page leave.
+		if (leaving.current || asking.current) return;
+		asking.current = true;
+		const ask = async () => {
+			try {
+				const found = await checkSession();
 				if (found === null && !leaving.current) {
 					// The page leaves with that, and the socket with the page: the
 					// close that follows is not asked about.
 					leaving.current = true;
 					onSessionLost();
 				}
-			},
-			() => {},
-		);
+			} catch {
+				// Nothing is said of a Worker that cannot be reached.
+			} finally {
+				asking.current = false;
+			}
+		};
+		void ask();
 	}, [onSessionLost]);
 	/** Leave on the user's word: the socket's closing with the page is not a session that ended. */
 	const signOutHere = () => {
