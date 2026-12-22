@@ -128,6 +128,8 @@ export async function signedInOn(request: Request, env: Env): Promise<SignedIn |
 		return null;
 	}
 	if (typeof claims !== 'object' || claims === null) return null;
+	// `iat` is written for the record, and read by no one: `exp` alone says
+	// whether the session still stands.
 	const { sub, name, avatar, exp } = claims as Record<string, unknown>;
 	if (
 		typeof sub !== 'string' ||
