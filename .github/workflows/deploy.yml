@@ -10,7 +10,8 @@
 # role for this Worker.
 # https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/
 #
-# The Worker's own secrets (AGENT_TOKEN, ZAI_CODING_CN_API_KEY) are not read
+# The Worker's own secrets (DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET,
+# DISCORD_GUILD_ID, SESSION_SECRET, ZAI_CODING_CN_API_KEY) are not read
 # from here: they live in Cloudflare, set once with `npx wrangler secret put`.
 #
 # The third-party actions are pinned to the commit of the release named next

@@ -49,9 +49,13 @@ const INITIAL_STATE: State = {
  * answer the socket never delivered; the harness deduplicates them by
  * operation id, so each runs once.
  *
- * `query` rides on the socket's URL, and carries the access token.
+ * The socket's URL carries no credentials: the browser sends the session's
+ * cookie with the upgrade, as it does with any same-origin request. A session
+ * ends on its own while the page may stay open, and the socket that closed
+ * then would only show as one that never reconnects, so `onClosed` is called
+ * on every close for the page to ask whether someone is still signed in.
  */
-export function usePiSession(object: string, query: Record<string, string>) {
+export function usePiSession(object: string, onClosed: () => void) {
 	const [state, setState] = useState<State>(INITIAL_STATE);
 	// Commands on a socket and not yet answered, by id: only their answers
 	// report on a command.
@@ -74,13 +78,13 @@ export function usePiSession(object: string, query: Record<string, string>) {
 	const agent = useAgent({
 		agent: 'assistant',
 		name: object,
-		query,
 		onOpen: () => setState((current) => ({ ...current, status: 'open' })),
 		onClose: () => {
 			// What was sent on that socket is not answered any more.
 			awaiting.current.clear();
 			mirror.close();
 			setState((current) => ({ ...current, status: 'closed' }));
+			onClosed();
 		},
 		onMessage: (event) => {
 			let message: ServerMessage;

@@ -48,7 +48,14 @@
 	},
 	/**
 	 * Secrets
-	 * AGENT_TOKEN: the token every request to an agent must carry.
+	 * DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET: the application the page
+	 * signs in with (https://discord.com/developers/applications), whose OAuth2
+	 * redirect is the Worker's origin followed by /api/auth/discord/callback.
+	 * DISCORD_GUILD_ID: the Discord server whose members may sign in. Only a
+	 * member of it is signed in.
+	 * SESSION_SECRET: a random secret that signs the sign-in's session cookie.
+	 * DISCORD_ALLOWED_USER_IDS is optional: of those members, the Discord user
+	 * ids that may sign in, separated by commas. Unset, any of them may.
 	 * ZAI_CODING_CN_API_KEY: the key of the Zhipu coding plan the agent's model
 	 * runs on. AI Gateway has no provider for Zhipu, so the Worker calls it directly.
 	 * Set each with `npx wrangler secret put <NAME>`, and in `.dev.vars` for local
@@ -56,7 +63,7 @@
 	 * https://developers.cloudflare.com/workers/wrangler/configuration/#secrets-configuration-property
 	 */
 	"secrets": {
-		"required": ["AGENT_TOKEN", "ZAI_CODING_CN_API_KEY"],
+		"required": ["DISCORD_CLIENT_ID", "DISCORD_CLIENT_SECRET", "DISCORD_GUILD_ID", "SESSION_SECRET", "ZAI_CODING_CN_API_KEY"],
 	},
 	/**
 	 * Smart Placement
