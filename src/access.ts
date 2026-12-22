@@ -6,6 +6,7 @@
  * are the Worker's, from `routes.ts`.
  */
 import { ROUTES } from './routes';
+import { isSignInFailure, SIGN_IN_FAILURE } from './sign-in';
 
 /** Why the Worker could not say who is signed in, in a sentence for the page to show as it is. */
 export class SessionCheckError extends Error {}
@@ -28,9 +29,11 @@ export type Session = {
 export const signInPath: string = ROUTES.signIn;
 
 /**
- * Why the last sign-in did not go through, as the Worker said through the
- * page's URL, or null when it said nothing. Whatever was there is removed
- * from the address bar, so that a reload does not say it again.
+ * Why the last sign-in did not go through, as the Worker said it through the
+ * page's URL, or null when it said nothing that is the Worker's own to say:
+ * the reason is named by its key, and a link anyone can write is not taken
+ * for the Worker's word. Whatever was there is removed from the address bar,
+ * so that a reload does not say it again.
  */
 export function signInError(): string | null {
 	const url = new URL(window.location.href);
@@ -38,7 +41,7 @@ export function signInError(): string | null {
 	if (said === null) return null;
 	url.searchParams.delete(ROUTES.errorQuery);
 	window.history.replaceState(null, '', url.href);
-	return said;
+	return isSignInFailure(said) ? SIGN_IN_FAILURE[said] : null;
 }
 
 /**
