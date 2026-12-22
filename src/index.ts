@@ -171,16 +171,15 @@ export default {
 		const check = async (req: Request) =>
 			(await admittedOn(req, env)) === null ? new Response('Unauthorized', { status: 401 }) : undefined;
 		if (pathname === ROUTES.session) {
-			// A fresh session id for the page to open its WebSocket against, the
-			// model it will run on, and who is signed in. The page checks its
-			// session with it before any socket opens.
+			// Who is signed in, and the model a new session runs on. The page
+			// checks its session with it before any socket opens, and opens its
+			// own session id; not to be stored, as it says who is signed in.
 			const user = await admittedOn(request, env);
 			if (user === null) return new Response('Unauthorized', { status: 401 });
-			return Response.json({
-				session: crypto.randomUUID(),
-				model: DEFAULT_MODEL_NAME,
-				user: { id: user.id, name: user.name, avatarUrl: avatarUrl(user) },
-			});
+			return Response.json(
+				{ model: DEFAULT_MODEL_NAME, user: { id: user.id, name: user.name, avatarUrl: avatarUrl(user) } },
+				{ headers: { 'Cache-Control': 'no-store' } },
+			);
 		}
 		return (
 			(await routeAgentRequest(request, env, { onBeforeConnect: check, onBeforeRequest: check })) ??

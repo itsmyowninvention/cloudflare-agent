@@ -733,7 +733,9 @@ function Chat({
 		if (leaving.current) return;
 		void checkSession().then(
 			(found) => {
-				if (found === null) {
+				// Read again here, as closes may overlap while the socket
+				// reconnects: the first to find the session gone made the page leave.
+				if (found === null && !leaving.current) {
 					// The page leaves with that, and the socket with the page: the
 					// close that follows is not asked about.
 					leaving.current = true;

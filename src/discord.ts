@@ -104,8 +104,11 @@ function isSnowflake(id: string | undefined): boolean {
 	return /^\d+$/.test(id ?? '');
 }
 
-/** Whether a secret is set to something: a binding that is missing is `undefined` at runtime, whatever the type says. */
-function isSet(secret: string | undefined): boolean {
+/**
+ * Whether a secret is set to something: a binding that is missing is
+ * `undefined` at runtime, whatever the type says.
+ */
+function isSet(secret: string | undefined): secret is string {
 	return secret !== undefined && secret !== '';
 }
 
@@ -114,17 +117,31 @@ function isSet(secret: string | undefined): boolean {
  * its id and its secret, the server by its id, and there is a secret to
  * sign the session with. Without them there is no one to let in, and no one
  * is: `required` in wrangler.jsonc asks that a secret be set, not that it
- * hold anything.
+ * hold anything. Said in the log, for whoever set the secrets.
  */
 function configured(env: Env): boolean {
-	return (
-		isSnowflake(env.DISCORD_CLIENT_ID) && isSet(env.DISCORD_CLIENT_SECRET) && isSnowflake(env.DISCORD_GUILD_ID) && isSet(env.SESSION_SECRET)
-	);
+	const set =
+		isSnowflake(env.DISCORD_CLIENT_ID) &&
+		isSet(env.DISCORD_CLIENT_SECRET) &&
+		isSnowflake(env.DISCORD_GUILD_ID) &&
+		isSet(env.SESSION_SECRET);
+	if (!set) {
+		console.error(
+			'Sign-in is not set up: DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and DISCORD_GUILD_ID name the application and the server, and SESSION_SECRET signs the session',
+		);
+	}
+	return set;
 }
 
+/**
+ * Whether `user` is among those the `DISCORD_ALLOWED_USER_IDS` secret names,
+ * when it names any: unset, every member may be signed in; set, only the
+ * user ids it names, separated by commas or whitespace. Set to nothing but
+ * those, it names no one, and no one is: a list left empty is no one being
+ * meant, and is not read as everyone.
+ */
 function admitted(user: SignedIn, env: Env): boolean {
-	const listed = (env.DISCORD_ALLOWED_USER_IDS ?? '').split(/[\s,]+/).filter((id) => id !== '');
-	return listed.length === 0 || listed.includes(user.id);
+	return !isSet(env.DISCORD_ALLOWED_USER_IDS) || env.DISCORD_ALLOWED_USER_IDS.split(/[\s,]+/).includes(user.id);
 }
 
 /** The callback Discord sends the browser back to, from `origin`. */
@@ -144,9 +161,13 @@ function randomHex(bytes: number): string {
 	return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** A response that sends the browser to `location`. */
+/**
+ * A response that sends the browser to `location`. Not to be stored: it may
+ * carry a cookie that signs a session, and the URL it answers may carry a
+ * code good once.
+ */
 function redirect(location: string): Response {
-	return new Response(null, { status: 302, headers: { Location: location } });
+	return new Response(null, { status: 302, headers: { Location: location, 'Cache-Control': 'no-store' } });
 }
 
 /** The page of `origin`, with `failure` for it to say when there is one. */
@@ -160,12 +181,7 @@ function pageUrl(origin: string, failure?: string): string {
 async function startSignIn(request: Request, env: Env): Promise<Response> {
 	if (request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
 	const { origin } = new URL(request.url);
-	if (!configured(env)) {
-		console.error(
-			'Sign-in is not set up: DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and DISCORD_GUILD_ID name the application and the server, and SESSION_SECRET signs the session',
-		);
-		return redirect(pageUrl(origin, DiscordFailure.unconfigured));
-	}
+	if (!configured(env)) return redirect(pageUrl(origin, DiscordFailure.unconfigured));
 	// The state ties Discord's answer to this attempt, and the verifier, whose
 	// challenge goes along, ties the code to it too (RFC 7636).
 	const state = randomHex(32);
@@ -209,12 +225,7 @@ async function finishSignIn(request: Request, env: Env): Promise<Response> {
 	// bound by is the attempt's state, checked next; with one server to ask, an
 	// `iss` left out has nothing more to say.
 	if (!query.getAll('iss').every((issuer) => issuer === ISSUER)) return back(DiscordFailure.unchecked);
-	if (!configured(env)) {
-		console.error(
-			'Sign-in is not set up: DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and DISCORD_GUILD_ID name the application and the server, and SESSION_SECRET signs the session',
-		);
-		return back(DiscordFailure.unconfigured);
-	}
+	if (!configured(env)) return back(DiscordFailure.unconfigured);
 	// The attempt this browser left with: its state, and the verifier of its challenge.
 	const attempt = cookieValue(request, ATTEMPT_COOKIE) ?? '';
 	const dot = attempt.indexOf('.');
@@ -275,8 +286,10 @@ async function discordUser(accessToken: string): Promise<SignedIn> {
 	if (typeof id !== 'string' || !/^\d+$/.test(id) || !(avatar === null || typeof avatar === 'string')) {
 		throw new Error('The user endpoint described no user');
 	}
-	// The display name is the global one; an account that has none goes by its username.
-	const name = typeof globalName === 'string' && globalName !== '' ? globalName : typeof username === 'string' ? username : id;
+	// The display name is the global one; an account that has none goes by its
+	// username, and one that names itself nowhere by its id.
+	const text = (value: unknown): string | null => (typeof value === 'string' && value !== '' ? value : null);
+	const name = text(globalName) ?? text(username) ?? id;
 	return { id, name, avatar };
 }
 
@@ -307,5 +320,5 @@ function endSession(request: Request): Response {
 	// origin of every POST it makes, and only a browser's could sign a user out.
 	const origin = request.headers.get('Origin');
 	if (origin !== null && origin !== new URL(request.url).origin) return new Response('Forbidden', { status: 403 });
-	return new Response(null, { status: 204, headers: { 'Set-Cookie': sessionEnded() } });
+	return new Response(null, { status: 204, headers: { 'Set-Cookie': sessionEnded(), 'Cache-Control': 'no-store' } });
 }

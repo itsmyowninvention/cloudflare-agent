@@ -74,7 +74,9 @@ export async function checkSession(): Promise<Session | null> {
 	const unnamed = new SessionCheckError('The server answered without saying who is signed in.');
 	if (typeof user !== 'object' || user === null) throw unnamed;
 	const { id, name, avatarUrl } = user as Record<string, unknown>;
-	if (typeof id !== 'string' || typeof name !== 'string' || typeof avatarUrl !== 'string') throw unnamed;
+	// An empty id names no account, and an empty avatar URL is one the browser
+	// asks the page itself for.
+	if (typeof id !== 'string' || id === '' || typeof name !== 'string' || typeof avatarUrl !== 'string' || avatarUrl === '') throw unnamed;
 	return { model, user: { id, name, avatarUrl } };
 }
 
