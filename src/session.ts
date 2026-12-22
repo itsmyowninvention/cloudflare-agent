@@ -105,13 +105,15 @@ export function sessionEnded(): string {
 /**
  * Who is signed in on `request`, or null when no one is: there is no
  * session cookie, it is not signed with `env`'s secret, or it has expired.
- * A secret that is set but empty signs no one in: `required` in
+ * A secret that is empty, or not set at all, signs no one in: `required` in
  * wrangler.jsonc asks that it be set, not that it hold anything, and an
  * empty one is a secret anyone can sign with.
  */
 export async function signedInOn(request: Request, env: Env): Promise<SignedIn | null> {
+	// A binding that is missing is `undefined` at runtime, whatever the type
+	// says, and there is nothing to trust a signature by.
 	const secret = env.SESSION_SECRET;
-	if (secret === '') return null;
+	if (secret === undefined || secret === '') return null;
 	const value = cookieValue(request, COOKIE) ?? '';
 	const dot = value.indexOf('.');
 	if (dot < 1) return null;

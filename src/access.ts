@@ -2,17 +2,10 @@
  * The page's access: a session the Worker signs when the browser signs in
  * with Discord, as a cookie the browser sends on its own. The page keeps
  * nothing: it asks the Worker who is signed in, sends the browser to Discord
- * to sign in, and asks the Worker to end the session.
+ * to sign in, and asks the Worker to end the session. The paths it asks on
+ * are the Worker's, from `routes.ts`.
  */
-
-/** The Worker's endpoint that says who is signed in, and the model a new session runs on. */
-const SESSION_PATH = '/api/session';
-/** Where the browser goes to sign in with Discord. */
-const SIGN_IN_PATH = '/api/auth/discord';
-/** What ends the session. */
-const SIGN_OUT_PATH = '/api/auth/logout';
-/** What the sign-in's callback says through the page's URL when it signed no one in. */
-const ERROR_QUERY = 'auth_error';
+import { ROUTES } from './routes';
 
 /** Why the Worker could not say who is signed in, in a sentence for the page to show as it is. */
 export class SessionCheckError extends Error {}
@@ -32,7 +25,7 @@ export type Session = {
 };
 
 /** Where the browser goes to sign in with Discord. */
-export const signInPath = SIGN_IN_PATH;
+export const signInPath: string = ROUTES.signIn;
 
 /**
  * Why the last sign-in did not go through, as the Worker said through the
@@ -41,9 +34,9 @@ export const signInPath = SIGN_IN_PATH;
  */
 export function signInError(): string | null {
 	const url = new URL(window.location.href);
-	const said = url.searchParams.get(ERROR_QUERY);
+	const said = url.searchParams.get(ROUTES.errorQuery);
 	if (said === null) return null;
-	url.searchParams.delete(ERROR_QUERY);
+	url.searchParams.delete(ROUTES.errorQuery);
 	window.history.replaceState(null, '', url.href);
 	return said;
 }
@@ -61,7 +54,7 @@ export function signInError(): string | null {
 export async function checkSession(): Promise<Session | null> {
 	let response: Response;
 	try {
-		response = await fetch(SESSION_PATH);
+		response = await fetch(ROUTES.session);
 	} catch {
 		throw new SessionCheckError('Could not reach the server. Try again.');
 	}
@@ -87,9 +80,10 @@ export async function checkSession(): Promise<Session | null> {
 
 /**
  * End the session: the Worker tells the browser to drop its cookie.
- * Rejects when the Worker cannot be reached or answers with an error.
+ * Rejects when the Worker cannot be reached or answers with an error. The
+ * message is not for the page: who is signed in was not in question.
  */
 export async function signOut(): Promise<void> {
-	const response = await fetch(SIGN_OUT_PATH, { method: 'POST' });
-	if (!response.ok) throw new SessionCheckError(`The server answered ${response.status}.`);
+	const response = await fetch(ROUTES.signOut, { method: 'POST' });
+	if (!response.ok) throw new Error(`The server answered ${response.status}.`);
 }

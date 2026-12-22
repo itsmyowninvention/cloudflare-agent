@@ -723,7 +723,13 @@ function Chat({
 	// that closed would only show as one that never reconnects: so the Worker
 	// is asked, as the page cannot read the cookie. A Worker that cannot be
 	// reached says nothing, and the next close asks again.
+	//
+	// Not when the user is signing out, though: the page leaves with their
+	// word, and the socket closes with the page. To ask then is to find the
+	// session just ended, and to say so over the sign-in they asked for.
+	const leaving = useRef(false);
 	const onClosed = useCallback(() => {
+		if (leaving.current) return;
 		void checkSession().then(
 			(found) => {
 				if (found === null) onSessionLost();
@@ -731,6 +737,11 @@ function Chat({
 			() => {},
 		);
 	}, [onSessionLost]);
+	/** Leave on the user's word: the socket's closing with the page is not a session that ended. */
+	const signOutHere = () => {
+		leaving.current = true;
+		onSignOut();
+	};
 	const {
 		status,
 		messages,
@@ -872,7 +883,7 @@ function Chat({
 										onOpen={openSession}
 										onPick={pickModel}
 										onNew={newSession}
-										onSignOut={onSignOut}
+										onSignOut={signOutHere}
 									/>
 								) : (
 									<button
@@ -1048,13 +1059,17 @@ function App() {
 	const check = useCallback(() => {
 		let current = true;
 		setAccess({ state: 'checking' });
+		// What the last sign-in said is taken out of the address bar now,
+		// whatever this check comes to: left there, it would be said again by
+		// the next check, or by a reload, long after the sign-in it was about.
+		const said = signInError() ?? undefined;
 		const run = async () => {
 			try {
 				const found = await checkSession();
 				if (!current) return;
 				if (found === null) {
-					// What the last sign-in said is shown once, with the sign-in it was about.
-					setAccess({ state: 'signed-out', error: signInError() ?? undefined });
+					// Said once, with the sign-in it was about.
+					setAccess({ state: 'signed-out', error: said });
 				} else {
 					setAccess({ state: 'ok', model: found.model, user: found.user });
 				}
@@ -1074,6 +1089,17 @@ function App() {
 
 	useEffect(() => check(), [check]);
 
+	// Stable from render to render, as the chat's socket closes are answered
+	// through them.
+	const onSessionLost = useCallback(() => setAccess({ state: 'signed-out', error: 'Your session ended. Sign in again.' }), []);
+	const onSignOut = useCallback(() => {
+		// The page is left whether or not the Worker hears: a session the
+		// browser kept is found by the next check, and its cookie ends with
+		// its time.
+		void signOut().catch(() => {});
+		setAccess({ state: 'signed-out' });
+	}, []);
+
 	if (access.state === 'checking') {
 		return <div className="grid min-h-dvh place-items-center bg-kumo-elevated text-sm text-kumo-subtle">Checking the session…</div>;
 	}
@@ -1081,20 +1107,7 @@ function App() {
 		return <SignIn error={access.error} retry={access.retry} />;
 	}
 
-	return (
-		<Chat
-			user={access.user}
-			defaultModel={access.model}
-			onSessionLost={() => setAccess({ state: 'signed-out', error: 'Your session ended. Sign in again.' })}
-			onSignOut={() => {
-				// The page is left whether or not the Worker hears: a session
-				// the browser kept is found by the next check, and its cookie
-				// ends with its time.
-				void signOut().catch(() => {});
-				setAccess({ state: 'signed-out' });
-			}}
-		/>
-	);
+	return <Chat user={access.user} defaultModel={access.model} onSessionLost={onSessionLost} onSignOut={onSignOut} />;
 }
 
 const root = document.getElementById('root');
