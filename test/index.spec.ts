@@ -420,11 +420,15 @@ describe('Sign-in with Discord', () => {
 		const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
 		const unset: Env = { ...testEnv(), DISCORD_GUILD_ID: undefined } as unknown as Env;
 		const unsetSecret: Env = { ...testEnv(), SESSION_SECRET: undefined } as unknown as Env;
+		const unsetClientSecret: Env = { ...testEnv(), DISCORD_CLIENT_SECRET: undefined } as unknown as Env;
 		for (const bare of [
 			testEnv({ DISCORD_GUILD_ID: '' }),
 			testEnv({ DISCORD_GUILD_ID: 'not-an-id' }),
 			unset,
 			testEnv({ DISCORD_CLIENT_ID: '' }),
+			testEnv({ DISCORD_CLIENT_ID: 'an-id, but not one of Discord' }),
+			testEnv({ DISCORD_CLIENT_SECRET: '' }),
+			unsetClientSecret,
 			testEnv({ SESSION_SECRET: '' }),
 			unsetSecret,
 		]) {
@@ -446,7 +450,7 @@ describe('Sign-in with Discord', () => {
 			spy.mockRestore();
 		}
 		// Said once per route that was asked.
-		expect(logged).toHaveBeenCalledTimes(12);
+		expect(logged).toHaveBeenCalledTimes(18);
 		logged.mockRestore();
 	});
 
@@ -521,13 +525,23 @@ describe('Sign-in with Discord', () => {
 		});
 	});
 
-	it('ends the session on POST /api/auth/logout', async () => {
-		const response = await fetchHandler(
-			new IncomingRequest(`${ORIGIN}${ROUTES.signOut}`, { method: 'POST' }),
-			testEnv(),
-			createExecutionContext(),
-		);
-		expect(response.status).toBe(204);
-		expect(response.headers.get('Set-Cookie')).toBe('agent-session=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax');
+	it('ends the session on a POST from the page, and on no other', async () => {
+		const signed = await signedInAs();
+		const ending = (headers: Record<string, string>) =>
+			fetchHandler(new IncomingRequest(`${ORIGIN}${ROUTES.signOut}`, { method: 'POST', headers }), testEnv(), createExecutionContext());
+		const ended = 'agent-session=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax';
+
+		// The page's own POST: a browser names the origin it comes from.
+		const fromThePage = await ending({ Origin: ORIGIN, Cookie: signed });
+		expect(fromThePage.status).toBe(204);
+		expect(fromThePage.headers.get('Set-Cookie')).toBe(ended);
+		// A caller that names no origin is no browser, and holds no session to protect.
+		expect((await ending({})).headers.get('Set-Cookie')).toBe(ended);
+
+		// A POST from another site, as a page there submits as a form, is not
+		// the user's word: the session stays, whatever cookie the browser sent.
+		const elsewhere = await ending({ Origin: 'https://another.example', Cookie: signed });
+		expect(elsewhere.status).toBe(403);
+		expect(elsewhere.headers.get('Set-Cookie')).toBeNull();
 	});
 });

@@ -104,15 +104,21 @@ function isSnowflake(id: string | undefined): boolean {
 	return /^\d+$/.test(id ?? '');
 }
 
+/** Whether a secret is set to something: a binding that is missing is `undefined` at runtime, whatever the type says. */
+function isSet(secret: string | undefined): boolean {
+	return secret !== undefined && secret !== '';
+}
+
 /**
- * Whether `env` is set up to sign someone in: the application and the server
- * are named by their ids, and there is a secret to sign the session with.
- * Without them there is no one to let in, and no one is: `required` in
- * wrangler.jsonc asks that a secret be set, not that it hold anything.
+ * Whether `env` is set up to sign someone in: the application is named by
+ * its id and its secret, the server by its id, and there is a secret to
+ * sign the session with. Without them there is no one to let in, and no one
+ * is: `required` in wrangler.jsonc asks that a secret be set, not that it
+ * hold anything.
  */
 function configured(env: Env): boolean {
 	return (
-		isSnowflake(env.DISCORD_CLIENT_ID) && isSnowflake(env.DISCORD_GUILD_ID) && env.SESSION_SECRET !== undefined && env.SESSION_SECRET !== ''
+		isSnowflake(env.DISCORD_CLIENT_ID) && isSet(env.DISCORD_CLIENT_SECRET) && isSnowflake(env.DISCORD_GUILD_ID) && isSet(env.SESSION_SECRET)
 	);
 }
 
@@ -156,7 +162,7 @@ async function startSignIn(request: Request, env: Env): Promise<Response> {
 	const { origin } = new URL(request.url);
 	if (!configured(env)) {
 		console.error(
-			'Sign-in is not set up: DISCORD_CLIENT_ID and DISCORD_GUILD_ID name the application and the server, and SESSION_SECRET signs the session',
+			'Sign-in is not set up: DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and DISCORD_GUILD_ID name the application and the server, and SESSION_SECRET signs the session',
 		);
 		return redirect(pageUrl(origin, DiscordFailure.unconfigured));
 	}
@@ -203,7 +209,7 @@ async function finishSignIn(request: Request, env: Env): Promise<Response> {
 	if (!query.getAll('iss').every((issuer) => issuer === ISSUER)) return back(DiscordFailure.unchecked);
 	if (!configured(env)) {
 		console.error(
-			'Sign-in is not set up: DISCORD_CLIENT_ID and DISCORD_GUILD_ID name the application and the server, and SESSION_SECRET signs the session',
+			'Sign-in is not set up: DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET and DISCORD_GUILD_ID name the application and the server, and SESSION_SECRET signs the session',
 		);
 		return back(DiscordFailure.unconfigured);
 	}
@@ -287,8 +293,17 @@ async function isInGuild(accessToken: string, guildId: string): Promise<boolean>
 	return true;
 }
 
-/** End the session: the browser is told to drop its cookie. */
+/**
+ * End the session, on the page's own word: the browser is told to drop its
+ * cookie. A browser says with `Origin` where a request comes from, and a POST
+ * from another site is not the user's, as one a page there submits as a form:
+ * answered with the cookie, it would sign the user out from under them.
+ */
 function endSession(request: Request): Response {
 	if (request.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+	// A caller that names no origin is no browser, and has no cookie of this
+	// page's to end.
+	const origin = request.headers.get('Origin');
+	if (origin !== null && origin !== new URL(request.url).origin) return new Response('Forbidden', { status: 403 });
 	return new Response(null, { status: 204, headers: { 'Set-Cookie': sessionEnded() } });
 }
