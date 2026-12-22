@@ -1,8 +1,9 @@
 import { env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { DEFAULT_MODEL_NAME } from '../src/config';
-import { DISCORD_ROUTES, DiscordFailure } from '../src/discord';
+import { DiscordFailure } from '../src/discord';
 import handler from '../src/index';
+import { ROUTES } from '../src/routes';
 import { sessionCookie, signedInOn, type SignedIn } from '../src/session';
 
 // For now, you'll need to do something like this to get a correctly-typed
@@ -15,15 +16,16 @@ if (fetchHandler === undefined) throw new Error('The Worker exports no fetch han
 
 const ORIGIN = 'https://example.com';
 const AGENT_URL = `${ORIGIN}/agents/assistant/demo`;
-const SESSION_URL = `${ORIGIN}/api/session`;
+const SESSION_URL = `${ORIGIN}${ROUTES.session}`;
 
-/** The Discord server whose members may sign in. */
+/** The Discord application the sign-in goes through, and the server whose members may sign in: both ids are snowflakes, digits only, as they are in truth. */
+const APP = '1234567890123456789';
 const GUILD = '1134557553011998840';
 const MEMBER_URL = `https://discord.com/api/v10/users/@me/guilds/${GUILD}/member`;
 
 /** The secrets a sign-in needs, as a deployed Worker has them. */
 const SECRETS = {
-	DISCORD_CLIENT_ID: 'client-id',
+	DISCORD_CLIENT_ID: APP,
 	DISCORD_CLIENT_SECRET: 'client-secret',
 	DISCORD_GUILD_ID: GUILD,
 	SESSION_SECRET: 'session-secret',
@@ -57,7 +59,7 @@ async function challengeOf(verifier: string): Promise<string> {
  * keeps for the callback.
  */
 const startSignIn = async (): Promise<{ state: string; challenge: string; cookie: string }> => {
-	const response = await fetchHandler(new IncomingRequest(`${ORIGIN}${DISCORD_ROUTES.signIn}`), testEnv(), createExecutionContext());
+	const response = await fetchHandler(new IncomingRequest(`${ORIGIN}${ROUTES.signIn}`), testEnv(), createExecutionContext());
 	const authorize = locationOf(response);
 	const setCookie = response.headers.get('Set-Cookie') ?? '';
 	return {
@@ -69,7 +71,7 @@ const startSignIn = async (): Promise<{ state: string; challenge: string; cookie
 
 /** Discord's callback for `state`, carrying `code`. */
 function callbackWith(code: string, state: string): string {
-	const callback = new URL(`${ORIGIN}${DISCORD_ROUTES.callback}`);
+	const callback = new URL(`${ORIGIN}${ROUTES.callback}`);
 	callback.searchParams.set('code', code);
 	callback.searchParams.set('state', state);
 	callback.searchParams.set('iss', 'https://discord.com');
@@ -177,20 +179,26 @@ describe('Pi agent worker', () => {
 		await waitOnExecutionContext(ctx);
 	});
 
-	it('refuses every request when the secret is set to nothing', async () => {
+	it('refuses every request when the secret is set to nothing, or not set at all', async () => {
 		// `required` in wrangler.jsonc asks that the secret be set, not that it
 		// hold anything. One set to nothing must not let anyone in: not a bare
 		// request, and not a session another secret signed either, as the
-		// Worker has no secret to trust a signature by.
-		const bare = testEnv({ SESSION_SECRET: '' });
-		const signed = await signedInAs();
-		const requests = [
-			new IncomingRequest(AGENT_URL),
-			new IncomingRequest(AGENT_URL, { headers: { Cookie: signed } }),
-			new IncomingRequest(SESSION_URL, { headers: { Cookie: signed } }),
-		];
-		for (const request of requests) {
-			expect((await fetchHandler(request, bare, createExecutionContext())).status).toBe(401);
+		// Worker has no secret to trust a signature by. Nor may a binding that
+		// is missing altogether, whatever the type says: that is the same 401,
+		// and not the error an unset key would make. A session signed with the
+		// word "undefined" for a secret is not let in by it either.
+		const signedElsewhere = await signedInAs();
+		const signedUndefined = (await sessionCookie(testEnv({ SESSION_SECRET: 'undefined' }), USER)).split(';')[0];
+		const unset = { ...testEnv(), SESSION_SECRET: undefined } as unknown as Env;
+		for (const bare of [testEnv({ SESSION_SECRET: '' }), unset]) {
+			const requests = [
+				new IncomingRequest(AGENT_URL),
+				new IncomingRequest(AGENT_URL, { headers: { Cookie: signedElsewhere } }),
+				new IncomingRequest(SESSION_URL, { headers: { Cookie: signedUndefined } }),
+			];
+			for (const request of requests) {
+				expect((await fetchHandler(request, bare, createExecutionContext())).status).toBe(401);
+			}
 		}
 	});
 
@@ -259,12 +267,12 @@ describe('Pi agent worker', () => {
 
 describe('Sign-in with Discord', () => {
 	it('sends the browser to Discord, with a state and a challenge of its own', async () => {
-		const response = await fetchHandler(new IncomingRequest(`${ORIGIN}${DISCORD_ROUTES.signIn}`), testEnv(), createExecutionContext());
+		const response = await fetchHandler(new IncomingRequest(`${ORIGIN}${ROUTES.signIn}`), testEnv(), createExecutionContext());
 		expect(response.status).toBe(302);
 		const authorize = locationOf(response);
 		expect(`${authorize.origin}${authorize.pathname}`).toBe('https://discord.com/api/oauth2/authorize');
 		expect(authorize.searchParams.get('client_id')).toBe(SECRETS.DISCORD_CLIENT_ID);
-		expect(authorize.searchParams.get('redirect_uri')).toBe(`${ORIGIN}${DISCORD_ROUTES.callback}`);
+		expect(authorize.searchParams.get('redirect_uri')).toBe(`${ORIGIN}${ROUTES.callback}`);
 		expect(authorize.searchParams.get('response_type')).toBe('code');
 		// Who the user is, and whether they are in a server: no more is asked.
 		expect(authorize.searchParams.get('scope')).toBe('identify guilds.members.read');
@@ -284,9 +292,9 @@ describe('Sign-in with Discord', () => {
 		// A POST to a page the browser goes to, and a GET to the one that ends
 		// a session, as a page the user merely opens must not sign out.
 		const others = [
-			[DISCORD_ROUTES.signIn, 'POST'],
-			[DISCORD_ROUTES.callback, 'POST'],
-			[DISCORD_ROUTES.signOut, 'GET'],
+			[ROUTES.signIn, 'POST'],
+			[ROUTES.callback, 'POST'],
+			[ROUTES.signOut, 'GET'],
 		] as const;
 		for (const [path, method] of others) {
 			const response = await fetchHandler(new IncomingRequest(`${ORIGIN}${path}`, { method }), testEnv(), createExecutionContext());
@@ -297,7 +305,7 @@ describe('Sign-in with Discord', () => {
 	it('sends the browser back when Discord refused, without trading anything', async () => {
 		const { calls } = mockDiscord();
 		const { cookie } = await startSignIn();
-		const callback = new URL(`${ORIGIN}${DISCORD_ROUTES.callback}`);
+		const callback = new URL(`${ORIGIN}${ROUTES.callback}`);
 		callback.searchParams.set('error', 'access_denied');
 		const response = await fetchHandler(
 			new IncomingRequest(callback.href, { headers: { Cookie: cookie } }),
@@ -324,7 +332,7 @@ describe('Sign-in with Discord', () => {
 			// Another authorization server's answer.
 			[new URL(`${callback.href}&iss=https%3A%2F%2Fanother.example`), cookie],
 			// No code to trade.
-			[new URL(`${ORIGIN}${DISCORD_ROUTES.callback}?state=${state}`), cookie],
+			[new URL(`${ORIGIN}${ROUTES.callback}?state=${state}`), cookie],
 		];
 		for (const [url, attempt] of cases) {
 			const response = await fetchHandler(
@@ -364,7 +372,7 @@ describe('Sign-in with Discord', () => {
 		expect(Object.fromEntries(token?.body ?? [])).toEqual({
 			grant_type: 'authorization_code',
 			code: 'the-code',
-			redirect_uri: `${ORIGIN}${DISCORD_ROUTES.callback}`,
+			redirect_uri: `${ORIGIN}${ROUTES.callback}`,
 			client_id: SECRETS.DISCORD_CLIENT_ID,
 			client_secret: SECRETS.DISCORD_CLIENT_SECRET,
 			code_verifier: expect.stringMatching(/^[0-9a-f]{64}$/),
@@ -380,10 +388,8 @@ describe('Sign-in with Discord', () => {
 	it('signs in only a member of the server', async () => {
 		const { state, cookie } = await startSignIn();
 		const cases: [() => Response, string | null][] = [
-			// Not in the server: Discord answers 404 for a member there is none of,
-			// and 403 for a server it will not say of.
+			// Not in the server: Discord answers 404 for a member there is none of.
 			[() => new Response('{"code":10004,"message":"Unknown Guild"}', { status: 404 }), DiscordFailure.notMember],
-			[() => new Response(null, { status: 403 }), DiscordFailure.notMember],
 			// In the server: a member whatever roles they hold, or none, and
 			// whatever else Discord says of them.
 			[() => Response.json({ roles: [], pending: false }), null],
@@ -404,32 +410,43 @@ describe('Sign-in with Discord', () => {
 		}
 	});
 
-	it('signs no one in while the server is not named', async () => {
+	it('signs no one in while the sign-in is not set up', async () => {
 		// `required` in wrangler.jsonc asks that a secret be set, not that it
-		// hold anything. With the server missing there is no one to be a
-		// member of, so no one is let in: not from a sign-in started then, and
-		// not from a callback of one started before. Said in the log, for
-		// whoever set the secrets.
+		// hold anything. With the application, the server or the secret missing,
+		// empty, or not an id at all, there is no one to verify against and
+		// nothing to sign with, so no one is let in: not from a sign-in started
+		// then, and not from a callback of one started before. Said in the log,
+		// for whoever set the secrets.
 		const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
-		const bare = testEnv({ DISCORD_GUILD_ID: '' });
-		const { calls, spy } = mockDiscord();
-		const start = await fetchHandler(new IncomingRequest(`${ORIGIN}${DISCORD_ROUTES.signIn}`), bare, createExecutionContext());
-		expect(locationOf(start).searchParams.get('auth_error')).toBe(DiscordFailure.unconfigured);
-		expect(start.headers.get('Set-Cookie')).toBeNull();
+		const unset: Env = { ...testEnv(), DISCORD_GUILD_ID: undefined } as unknown as Env;
+		const unsetSecret: Env = { ...testEnv(), SESSION_SECRET: undefined } as unknown as Env;
+		for (const bare of [
+			testEnv({ DISCORD_GUILD_ID: '' }),
+			testEnv({ DISCORD_GUILD_ID: 'not-an-id' }),
+			unset,
+			testEnv({ DISCORD_CLIENT_ID: '' }),
+			testEnv({ SESSION_SECRET: '' }),
+			unsetSecret,
+		]) {
+			const { calls, spy } = mockDiscord();
+			const start = await fetchHandler(new IncomingRequest(`${ORIGIN}${ROUTES.signIn}`), bare, createExecutionContext());
+			expect(locationOf(start).searchParams.get('auth_error')).toBe(DiscordFailure.unconfigured);
+			expect(start.headers.get('Set-Cookie')).toBeNull();
 
-		const { state, cookie } = await startSignIn();
-		const response = await fetchHandler(
-			new IncomingRequest(callbackWith('the-code', state), { headers: { Cookie: cookie } }),
-			bare,
-			createExecutionContext(),
-		);
-		expect(locationOf(response).searchParams.get('auth_error')).toBe(DiscordFailure.unconfigured);
-		expect(sessionCookies(response)).toEqual([]);
-		// Discord is not asked: whatever it would say could not be checked.
-		expect(calls).toEqual([]);
-		spy.mockRestore();
+			const { state, cookie } = await startSignIn();
+			const response = await fetchHandler(
+				new IncomingRequest(callbackWith('the-code', state), { headers: { Cookie: cookie } }),
+				bare,
+				createExecutionContext(),
+			);
+			expect(locationOf(response).searchParams.get('auth_error')).toBe(DiscordFailure.unconfigured);
+			expect(sessionCookies(response)).toEqual([]);
+			// Discord is not asked: whatever it would say could not be checked.
+			expect(calls).toEqual([]);
+			spy.mockRestore();
+		}
 		// Said once per route that was asked.
-		expect(logged).toHaveBeenCalledTimes(2);
+		expect(logged).toHaveBeenCalledTimes(12);
 		logged.mockRestore();
 	});
 
@@ -469,6 +486,9 @@ describe('Sign-in with Discord', () => {
 			{ user: () => Response.json({ id: 'not-an-id', username: 'discord' }) },
 			// A membership Discord will not speak of, which is not a member's absence.
 			{ member: () => new Response(null, { status: 500 }) },
+			// A 403 is the request's own refusal, as of a token without the
+			// scope: it says nothing of whether the user is in the server.
+			{ member: () => new Response('{"code":50001,"message":"Missing Access"}', { status: 403 }) },
 		];
 		for (const answer of answers) {
 			const { spy } = mockDiscord(answer);
@@ -503,7 +523,7 @@ describe('Sign-in with Discord', () => {
 
 	it('ends the session on POST /api/auth/logout', async () => {
 		const response = await fetchHandler(
-			new IncomingRequest(`${ORIGIN}${DISCORD_ROUTES.signOut}`, { method: 'POST' }),
+			new IncomingRequest(`${ORIGIN}${ROUTES.signOut}`, { method: 'POST' }),
 			testEnv(),
 			createExecutionContext(),
 		);

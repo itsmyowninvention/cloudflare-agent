@@ -21,6 +21,7 @@
  * https://discord.com/developers/docs/topics/oauth2
  */
 import { base64url, cookieValue, matchesSecret, sessionCookie, sessionEnded, signedInOn, type SignedIn } from './session';
+import { ROUTES } from './routes';
 
 // `DISCORD_ALLOWED_USER_IDS` is an optional secret: wrangler.jsonc does not
 // require it, so `wrangler types` knows nothing of it. `Env` is the global the
@@ -37,13 +38,6 @@ declare global {
 		}
 	}
 }
-
-/** The routes that answer without a session: they are how one is got and ended. */
-export const DISCORD_ROUTES = {
-	signIn: '/api/auth/discord',
-	callback: '/api/auth/discord/callback',
-	signOut: '/api/auth/logout',
-} as const;
 
 /** What the callback says through the page's URL when it signs no one in. */
 export const DiscordFailure = {
@@ -75,16 +69,16 @@ const ATTEMPT_SECONDS = 10 * 60;
 
 const encoder = new TextEncoder();
 
-/** Whether `pathname` is one of the sign-in routes. */
+/** Whether `pathname` is one of the sign-in routes, which answer without a session: they are how one is got and ended. */
 export function isDiscordRoute(pathname: string): boolean {
-	return Object.values(DISCORD_ROUTES).some((route) => route === pathname);
+	return pathname === ROUTES.signIn || pathname === ROUTES.callback || pathname === ROUTES.signOut;
 }
 
 /** Answer a request to one of the sign-in routes. */
 export async function handleDiscordRoute(request: Request, env: Env): Promise<Response> {
 	const { pathname } = new URL(request.url);
-	if (pathname === DISCORD_ROUTES.signIn) return startSignIn(request, env);
-	if (pathname === DISCORD_ROUTES.callback) return finishSignIn(request, env);
+	if (pathname === ROUTES.signIn) return startSignIn(request, env);
+	if (pathname === ROUTES.callback) return finishSignIn(request, env);
 	return endSession(request);
 }
 
@@ -105,13 +99,21 @@ export function avatarUrl(user: SignedIn): string {
 	return `https://cdn.discordapp.com/embed/avatars/${(BigInt(user.id) >> 22n) % 6n}.png`;
 }
 
+/** A Discord id, which is a snowflake: digits only. A binding that is missing is `undefined` at runtime, whatever the type says, and is no id. */
+function isSnowflake(id: string | undefined): boolean {
+	return /^\d+$/.test(id ?? '');
+}
+
 /**
- * Whether `env` names the server whose members may sign in. Without it there
- * is no one to let in, and no one is: `required` in wrangler.jsonc asks that
- * a secret be set, not that it hold anything.
+ * Whether `env` is set up to sign someone in: the application and the server
+ * are named by their ids, and there is a secret to sign the session with.
+ * Without them there is no one to let in, and no one is: `required` in
+ * wrangler.jsonc asks that a secret be set, not that it hold anything.
  */
 function configured(env: Env): boolean {
-	return env.DISCORD_GUILD_ID !== '';
+	return (
+		isSnowflake(env.DISCORD_CLIENT_ID) && isSnowflake(env.DISCORD_GUILD_ID) && env.SESSION_SECRET !== undefined && env.SESSION_SECRET !== ''
+	);
 }
 
 function admitted(user: SignedIn, env: Env): boolean {
@@ -121,14 +123,14 @@ function admitted(user: SignedIn, env: Env): boolean {
 
 /** The callback Discord sends the browser back to, from `origin`. */
 function callbackUrl(origin: string): string {
-	return `${origin}${DISCORD_ROUTES.callback}`;
+	return `${origin}${ROUTES.callback}`;
 }
 
 /** The attempt's cookie, holding `value` for `maxAge` seconds: expired already when that is 0. */
 function attemptCookie(value: string, maxAge: number): string {
 	// Scoped to the sign-in's path, so that the browser brings it back to the
 	// callback and to nothing else.
-	return `${ATTEMPT_COOKIE}=${value}; Max-Age=${maxAge}; Path=${DISCORD_ROUTES.signIn}; HttpOnly; Secure; SameSite=Lax`;
+	return `${ATTEMPT_COOKIE}=${value}; Max-Age=${maxAge}; Path=${ROUTES.signIn}; HttpOnly; Secure; SameSite=Lax`;
 }
 
 /** `bytes` of randomness, as hex. */
@@ -144,7 +146,7 @@ function redirect(location: string): Response {
 /** The page of `origin`, with `failure` for it to say when there is one. */
 function pageUrl(origin: string, failure?: string): string {
 	const page = new URL('/', origin);
-	if (failure !== undefined) page.searchParams.set('auth_error', failure);
+	if (failure !== undefined) page.searchParams.set(ROUTES.errorQuery, failure);
 	return page.href;
 }
 
@@ -153,7 +155,9 @@ async function startSignIn(request: Request, env: Env): Promise<Response> {
 	if (request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
 	const { origin } = new URL(request.url);
 	if (!configured(env)) {
-		console.error('Sign-in is not set up: DISCORD_GUILD_ID names the server whose members may sign in');
+		console.error(
+			'Sign-in is not set up: DISCORD_CLIENT_ID and DISCORD_GUILD_ID name the application and the server, and SESSION_SECRET signs the session',
+		);
 		return redirect(pageUrl(origin, DiscordFailure.unconfigured));
 	}
 	// The state ties Discord's answer to this attempt, and the verifier, whose
@@ -198,7 +202,9 @@ async function finishSignIn(request: Request, env: Env): Promise<Response> {
 	// and one named twice is not Discord's.
 	if (!query.getAll('iss').every((issuer) => issuer === ISSUER)) return back(DiscordFailure.unchecked);
 	if (!configured(env)) {
-		console.error('Sign-in is not set up: DISCORD_GUILD_ID names the server whose members may sign in');
+		console.error(
+			'Sign-in is not set up: DISCORD_CLIENT_ID and DISCORD_GUILD_ID name the application and the server, and SESSION_SECRET signs the session',
+		);
 		return back(DiscordFailure.unconfigured);
 	}
 	// The attempt this browser left with: its state, and the verifier of its challenge.
@@ -268,14 +274,15 @@ async function discordUser(accessToken: string): Promise<SignedIn> {
 
 /**
  * Whether the bearer of `accessToken` is in `guildId`, as Discord says of
- * them: it answers with the member when they are, 404 when they are not, and
- * 403 for a server it will not say of.
+ * them: it answers with the member when they are, and 404 when they are not.
+ * Anything else is not an answer to that, and is an error: a 403, for one,
+ * is Discord refusing the request itself, which says nothing of the member.
  */
 async function isInGuild(accessToken: string, guildId: string): Promise<boolean> {
 	const response = await fetch(`https://discord.com/api/v10/users/@me/guilds/${guildId}/member`, {
 		headers: { Authorization: `Bearer ${accessToken}` },
 	});
-	if (response.status === 403 || response.status === 404) return false;
+	if (response.status === 404) return false;
 	if (!response.ok) throw new Error(`The member endpoint answered ${response.status}`);
 	return true;
 }

@@ -9,6 +9,7 @@ import { routeAgentRequest } from 'agents/routing';
 import { WebSockets } from 'agents/websockets';
 import { DEFAULT_MODEL, DEFAULT_MODEL_NAME } from './config';
 import { admittedOn, avatarUrl, handleDiscordRoute, isDiscordRoute } from './discord';
+import { ROUTES } from './routes';
 import { PiSessionSockets } from './sockets';
 import { createWorkspaceTools } from './workspace';
 
@@ -169,7 +170,7 @@ export default {
 		// The session's cookie comes with the request, a WebSocket upgrade as much as any other.
 		const check = async (req: Request) =>
 			(await admittedOn(req, env)) === null ? new Response('Unauthorized', { status: 401 }) : undefined;
-		if (pathname === '/api/session') {
+		if (pathname === ROUTES.session) {
 			// A fresh session id for the page to open its WebSocket against, the
 			// model it will run on, and who is signed in. The page checks its
 			// session with it before any socket opens.
