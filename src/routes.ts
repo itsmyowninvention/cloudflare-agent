@@ -10,10 +10,14 @@ export const ROUTES = {
 	session: '/api/session',
 	/** Where the browser goes to sign in with Discord. */
 	signIn: '/api/auth/discord',
-	/** Where Discord sends the browser back to, with a code. */
+	/**
+	 * Where Discord sends the browser back to, with a code. Under the sign-in's
+	 * path, and to stay so: the sign-in keeps its attempt in a cookie scoped to
+	 * that path, and the browser brings it here, and nowhere else.
+	 */
 	callback: '/api/auth/discord/callback',
 	/** What ends the session, on a POST. */
 	signOut: '/api/auth/logout',
-	/** What the callback says through the page's URL when it signed no one in. */
+	/** What the callback names through the page's URL when it signed no one in: the key of a sign-in failure (`sign-in.ts`), and not the sentence. */
 	errorQuery: 'auth_error',
 } as const;

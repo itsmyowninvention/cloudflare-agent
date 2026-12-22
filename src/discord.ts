@@ -22,6 +22,7 @@
  */
 import { base64url, cookieValue, matchesSecret, sessionCookie, sessionEnded, signedInOn, type SignedIn } from './session';
 import { ROUTES } from './routes';
+import type { SignInFailure } from './sign-in';
 
 // `DISCORD_ALLOWED_USER_IDS` is an optional secret: wrangler.jsonc does not
 // require it, so `wrangler types` knows nothing of it. `Env` is the global the
@@ -38,22 +39,6 @@ declare global {
 		}
 	}
 }
-
-/** What the callback says through the page's URL when it signs no one in. */
-export const DiscordFailure = {
-	/** Discord answered the authorization request with an error. */
-	refused: 'Discord did not sign you in. Try again.',
-	/** No attempt of this Worker's came back, so the answer is not checked to be Discord's. */
-	unchecked: 'The sign-in could not be checked. Start it again.',
-	/** Discord would not trade the code, say who the user is, or say whether they are in the server. */
-	failed: 'Discord did not answer. Try again.',
-	/** The account is in no such server. */
-	notMember: 'This agent is for members of its Discord server, and this account is not in the server: join it, then sign in again.',
-	/** The account is a member, but not one of those named as allowed. */
-	unlisted: 'This Discord account may not sign in here.',
-	/** The Worker names no Discord server, so there is no one to be a member of. */
-	unconfigured: 'Sign-in is not set up on the server. Try again later.',
-} as const;
 
 const AUTHORIZE_URL = 'https://discord.com/api/oauth2/authorize';
 const TOKEN_URL = 'https://discord.com/api/v10/oauth2/token';
@@ -170,8 +155,8 @@ function redirect(location: string): Response {
 	return new Response(null, { status: 302, headers: { Location: location, 'Cache-Control': 'no-store' } });
 }
 
-/** The page of `origin`, with `failure` for it to say when there is one. */
-function pageUrl(origin: string, failure?: string): string {
+/** The page of `origin`, with `failure` named for it to say when there is one. */
+function pageUrl(origin: string, failure?: SignInFailure): string {
 	const page = new URL('/', origin);
 	if (failure !== undefined) page.searchParams.set(ROUTES.errorQuery, failure);
 	return page.href;
@@ -181,7 +166,7 @@ function pageUrl(origin: string, failure?: string): string {
 async function startSignIn(request: Request, env: Env): Promise<Response> {
 	if (request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
 	const { origin } = new URL(request.url);
-	if (!configured(env)) return redirect(pageUrl(origin, DiscordFailure.unconfigured));
+	if (!configured(env)) return redirect(pageUrl(origin, 'unconfigured'));
 	// The state ties Discord's answer to this attempt, and the verifier, whose
 	// challenge goes along, ties the code to it too (RFC 7636).
 	const state = randomHex(32);
@@ -212,30 +197,30 @@ async function finishSignIn(request: Request, env: Env): Promise<Response> {
 	const url = new URL(request.url);
 	const query = url.searchParams;
 
-	/** Back to the page, the attempt over, with `failure` for the page to say when there is one. */
-	const back = (failure?: string): Response => {
+	/** Back to the page, the attempt over, with `failure` named for the page to say. */
+	const back = (failure?: SignInFailure): Response => {
 		const response = redirect(pageUrl(url.origin, failure));
 		response.headers.append('Set-Cookie', attemptCookie('', 0));
 		return response;
 	};
 
-	if (query.has('error')) return back(DiscordFailure.refused);
+	if (query.has('error')) return back('refused');
 	// Discord names itself in `iss` when it answers: another issuer named there
 	// is another server's answer, and so is one named twice. What the answer is
 	// bound by is the attempt's state, checked next; with one server to ask, an
 	// `iss` left out has nothing more to say.
-	if (!query.getAll('iss').every((issuer) => issuer === ISSUER)) return back(DiscordFailure.unchecked);
-	if (!configured(env)) return back(DiscordFailure.unconfigured);
+	if (!query.getAll('iss').every((issuer) => issuer === ISSUER)) return back('unchecked');
+	if (!configured(env)) return back('unconfigured');
 	// The attempt this browser left with: its state, and the verifier of its challenge.
 	const attempt = cookieValue(request, ATTEMPT_COOKIE) ?? '';
 	const dot = attempt.indexOf('.');
-	if (dot < 1) return back(DiscordFailure.unchecked);
+	if (dot < 1) return back('unchecked');
 	const started = attempt.slice(0, dot);
 	const verifier = attempt.slice(dot + 1);
 	const code = query.get('code');
 	const state = query.get('state');
 	if (code === null || code === '' || verifier === '' || state === null || !matchesSecret(state, started)) {
-		return back(DiscordFailure.unchecked);
+		return back('unchecked');
 	}
 	let user: SignedIn;
 	let inGuild: boolean;
@@ -247,10 +232,10 @@ async function finishSignIn(request: Request, env: Env): Promise<Response> {
 		// Logged, as it may name a status of Discord's; the browser gets an
 		// answer it can rely on.
 		console.error('Discord did not sign the user in', error);
-		return back(DiscordFailure.failed);
+		return back('failed');
 	}
-	if (!inGuild) return back(DiscordFailure.notMember);
-	if (!admitted(user, env)) return back(DiscordFailure.unlisted);
+	if (!inGuild) return back('notMember');
+	if (!admitted(user, env)) return back('unlisted');
 	const response = redirect(pageUrl(url.origin));
 	response.headers.append('Set-Cookie', attemptCookie('', 0));
 	response.headers.append('Set-Cookie', await sessionCookie(env, user));

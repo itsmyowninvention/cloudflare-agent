@@ -1,10 +1,10 @@
 import { env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { DEFAULT_MODEL_NAME } from '../src/config';
-import { DiscordFailure } from '../src/discord';
 import handler from '../src/index';
 import { ROUTES } from '../src/routes';
 import { sessionCookie, signedInOn, type SignedIn } from '../src/session';
+import { isSignInFailure, SIGN_IN_FAILURE } from '../src/sign-in';
 
 // For now, you'll need to do something like this to get a correctly-typed
 // `Request` to pass to `worker.fetch()`.
@@ -289,7 +289,9 @@ describe('Sign-in with Discord', () => {
 		expect(authorize.searchParams.get('state')).toMatch(/^[0-9a-f]{64}$/);
 		expect(authorize.searchParams.get('code_challenge')).toMatch(/^[A-Za-z0-9_-]{43}$/);
 		// The attempt is kept where the page cannot read it, and only the
-		// callback's path brings it back.
+		// callback's path brings it back: which is under the sign-in's path, as
+		// the cookie is scoped to that.
+		expect(ROUTES.callback.startsWith(`${ROUTES.signIn}/`)).toBe(true);
 		expect(response.headers.get('Set-Cookie')).toMatch(
 			new RegExp(
 				`^discord-oauth=${authorize.searchParams.get('state')}\\.[0-9a-f]{64}; Max-Age=600; Path=/api/auth/discord; HttpOnly; Secure; SameSite=Lax$`,
@@ -322,7 +324,7 @@ describe('Sign-in with Discord', () => {
 			createExecutionContext(),
 		);
 		expect(locationOf(response).origin + locationOf(response).pathname).toBe(`${ORIGIN}/`);
-		expect(locationOf(response).searchParams.get('auth_error')).toBe(DiscordFailure.refused);
+		expect(locationOf(response).searchParams.get('auth_error')).toBe('refused');
 		// The attempt is over, however the sign-in went.
 		expect(response.headers.get('Set-Cookie')).toContain('Max-Age=0');
 		expect(calls).toEqual([]);
@@ -349,9 +351,7 @@ describe('Sign-in with Discord', () => {
 				testEnv(),
 				createExecutionContext(),
 			);
-			expect(locationOf(response).searchParams.get('auth_error'), `callback ${url.href} with cookie ${attempt}`).toBe(
-				DiscordFailure.unchecked,
-			);
+			expect(locationOf(response).searchParams.get('auth_error'), `callback ${url.href} with cookie ${attempt}`).toBe('unchecked');
 		}
 		expect(calls).toEqual([]);
 	});
@@ -400,7 +400,7 @@ describe('Sign-in with Discord', () => {
 		const { state, cookie } = await startSignIn();
 		const cases: [() => Response, string | null][] = [
 			// Not in the server: Discord answers 404 for a member there is none of.
-			[() => new Response('{"code":10004,"message":"Unknown Guild"}', { status: 404 }), DiscordFailure.notMember],
+			[() => new Response('{"code":10004,"message":"Unknown Guild"}', { status: 404 }), 'notMember'],
 			// In the server: a member whatever roles they hold, or none, and
 			// whatever else Discord says of them.
 			[() => Response.json({ roles: [], pending: false }), null],
@@ -445,7 +445,7 @@ describe('Sign-in with Discord', () => {
 		]) {
 			const { calls, spy } = mockDiscord();
 			const start = await fetchHandler(new IncomingRequest(`${ORIGIN}${ROUTES.signIn}`), bare, createExecutionContext());
-			expect(locationOf(start).searchParams.get('auth_error')).toBe(DiscordFailure.unconfigured);
+			expect(locationOf(start).searchParams.get('auth_error')).toBe('unconfigured');
 			expect(start.headers.get('Set-Cookie')).toBeNull();
 
 			const { state, cookie } = await startSignIn();
@@ -454,7 +454,7 @@ describe('Sign-in with Discord', () => {
 				bare,
 				createExecutionContext(),
 			);
-			expect(locationOf(response).searchParams.get('auth_error')).toBe(DiscordFailure.unconfigured);
+			expect(locationOf(response).searchParams.get('auth_error')).toBe('unconfigured');
 			expect(sessionCookies(response)).toEqual([]);
 			// Discord is not asked: whatever it would say could not be checked.
 			expect(calls).toEqual([]);
@@ -473,7 +473,7 @@ describe('Sign-in with Discord', () => {
 			testEnv({ DISCORD_ALLOWED_USER_IDS: '123, 456' }),
 			createExecutionContext(),
 		);
-		expect(locationOf(refused).searchParams.get('auth_error')).toBe(DiscordFailure.unlisted);
+		expect(locationOf(refused).searchParams.get('auth_error')).toBe('unlisted');
 		expect(sessionCookies(refused)).toEqual([]);
 
 		// The same account, once named: signed in, with no failure to show.
@@ -512,7 +512,7 @@ describe('Sign-in with Discord', () => {
 				testEnv(),
 				createExecutionContext(),
 			);
-			expect(locationOf(response).searchParams.get('auth_error')).toBe(DiscordFailure.failed);
+			expect(locationOf(response).searchParams.get('auth_error')).toBe('failed');
 			expect(sessionCookies(response)).toEqual([]);
 			spy.mockRestore();
 		}
@@ -534,6 +534,20 @@ describe('Sign-in with Discord', () => {
 			...USER,
 			name: 'discord',
 		});
+	});
+
+	it('names a failure by its key, and the page takes no other word for it', () => {
+		// The callback writes a key in the page's URL, and the page says the
+		// sentence of it: a link that says anything else says nothing, whoever
+		// wrote it and whatever they would have the page say.
+		for (const key of Object.keys(SIGN_IN_FAILURE)) {
+			expect(isSignInFailure(key)).toBe(true);
+			expect(SIGN_IN_FAILURE[key as keyof typeof SIGN_IN_FAILURE]).not.toBe('');
+		}
+		for (const other of ['', ' ', 'notMember ', 'Sign in at another site instead', 'undefined', '__proto__', 'constructor']) {
+			expect(isSignInFailure(other)).toBe(false);
+		}
+		expect(isSignInFailure(null)).toBe(false);
 	});
 
 	it('ends the session on a POST from the page, and on no other', async () => {
